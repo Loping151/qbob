@@ -29,13 +29,16 @@ logger = logging.getLogger("qqbot.plugins")
 PLUGIN_ROOT = Path(__file__).resolve().parent
 BUILTIN_DIR = PLUGIN_ROOT / "built-in"
 
-# 点位 -> (跑法, 说明). pipe: 非 None 返回值替换后继续传; first: 首个非 None 即采用
+# 点位 -> (跑法, 说明). pipe: 非 None 返回值替换后继续传; first: 首个非 None 即采用;
+# each: 逐个通知, 返回值不用
 HOOK_POINTS = {
     "message_out": ("pipe", "发送前的整条 OneBot 消息(段列表) -> 新段列表"),
     "text_out": ("pipe", "单个文本段 -> 它的 markdown 版本(纯文本版不变)"),
     "forward_out": ("first", "合并转发节点(群聊和私聊) -> (纯文本, markdown) 或 {card, plain, md}(card 为 None 发文字) 代替逐条摊平"),
     "payload_out": ("first", "单条平台消息体 -> 拆/换成若干条消息体"),
     "event_in": ("pipe", "下发给 OneBot 后端前的消息事件 -> 新事件, False 丢弃"),
+    "message_blocked": ("each", "收到了但不下发给后端的消息(群未启用/不合规/配额静默, 私聊黑名单); "
+                                "ctx.blocked 说明原因, ctx.reply 只走被动回复"),
 }
 
 
@@ -71,12 +74,15 @@ class ConfigField:
 
 @dataclass
 class HookContext:
-    """钩子上下文; plan 仅 forward_out 有."""
+    """钩子上下文; plan 仅 forward_out 有, blocked / reply 仅 message_blocked 有."""
 
     bot: "BotInstance"
     chat_type: str = ""
     peer_openid: str = ""
     plan: Any = None
+    blocked: dict | None = None
+    # async (message, text_image=True) -> mid: 引用这条消息回复, 只走被动回复
+    reply: Callable[..., Awaitable[int]] | None = None
 
 
 Hook = Callable[..., Awaitable[Any]]
@@ -288,6 +294,10 @@ class PluginManager:
         return [(p, fn) for p in self._ordered() if p.enabled
                 for fn in p.hooks.get(point, ())]
 
+    def has_hook(self, point: str) -> bool:
+        """有没有开着的插件挂了这个点位(没有就不必为它准备参数)."""
+        return bool(self._hooks(point))
+
     # ---------------- 调用 ----------------
 
     @staticmethod
@@ -326,6 +336,14 @@ class PluginManager:
                 return result
         return None
 
+    async def notify(self, point: str, ctx: HookContext, *args: Any) -> None:
+        """逐个通知; 出错(包括 ctx.reply 发送失败的 SendError)只记日志, 后面的照样通知."""
+        for plugin, fn in self._hooks(point):
+            try:
+                await fn(ctx, *args)
+            except Exception:
+                logger.exception("插件 %s 的 %s 钩子出错, 跳过", plugin.name, point)
+
 
 # 各点位接受的返回值形状
 _RESULT_OK = {
@@ -337,6 +355,7 @@ _RESULT_OK = {
         and isinstance(r.get("plain"), str) and isinstance(r.get("md"), (str, type(None)))),
     "payload_out": lambda r: isinstance(r, list) and all(isinstance(x, dict) for x in r),
     "event_in": lambda r: r is False or isinstance(r, dict),
+    "message_blocked": lambda r: True,
 }
 
 

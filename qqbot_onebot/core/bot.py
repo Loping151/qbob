@@ -33,7 +33,8 @@ from ..db import Database
 from ..idmap import IdMap
 from ..qq.api import BATCH_REMOVE_MAX, QQApiClient, QQApiError
 from ..onebot import events as ob_events
-from ..onebot.segments import ATTACHMENT_TAG_RE, clean_name, inline_markup, split_faces
+from ..onebot.segments import (ATTACHMENT_TAG_RE, clean_name, inline_markup,
+                               normalize_message, split_faces)
 from ..plugin import HookContext, registry as plugins
 from .access import AccessControl
 from .builtin import BuiltinCommands, match_builtin
@@ -1497,16 +1498,50 @@ class BotInstance:
                 )
         return segments
 
-    async def _group_gate(self, group_openid: str, text: str) -> bool:
-        """群合规总闸."""
+    async def _group_gate(self, group_openid: str, text: str,
+                          recheck: bool = False) -> bool:
+        """群合规总闸. 内置指令与 recheck(@bot 且有插件接 message_blocked)先复查再判."""
         state = await self.group_state(group_openid, reason="first-seen")
         if state.compliant:
             return True
-        if match_builtin(text) is not None:
+        if recheck or match_builtin(text) is not None:
             state = await self.group_state(
-                group_openid, refresh=True, reason="builtin-cmd"
+                group_openid, refresh=True,
+                reason="blocked-at" if recheck else "builtin-cmd",
             )
         return state.compliant
+
+    async def _notify_blocked(self, reason: str, chat_type: str, peer_openid: str,
+                              mid: int, event: dict) -> None:
+        """收到了但不下发给后端的消息交给插件(message_blocked); 它只能被动回复.
+
+        reason: not_enabled(群未启用/私聊黑名单) / noncompliant(群没开主动发言或全量接收)
+        / quota(主动消息日配额用完, 静默中).
+        """
+        if not plugins.has_hook("message_blocked"):
+            return
+        blocked: dict[str, Any] = {
+            "reason": reason, "enabled": self.peer_enabled(chat_type, peer_openid)}
+        if chat_type == "group":
+            state = self._peer_states.get(("group", peer_openid)) or PeerState()
+            blocked.update(
+                compliant=state.compliant,
+                state_known=state.api_ok or state.proactive_known,
+                allow_proactive=state.allow_proactive,
+                recv_msg_setting=state.recv_msg_setting,
+                recv_all=state.recv_msg_setting == "all" or state.inferred_recv_all,
+                require_recv_all=PeerState.require_recv_all,
+                bot_role=state.bot_role,
+            )
+
+        async def reply(message, text_image: bool = True) -> int:
+            return await self.sender.send(
+                chat_type, peer_openid,
+                [{"type": "reply", "data": {"id": str(mid)}}, *normalize_message(message)],
+                text_image=text_image, passive_only=True)
+
+        await plugins.notify("message_blocked", HookContext(
+            self, chat_type, peer_openid, blocked=blocked, reply=reply), event)
 
     @staticmethod
     def _norm_role(role: object) -> str:
@@ -1590,10 +1625,13 @@ class BotInstance:
             for seg in content_segs
         )
         builtin = None if at_others else match_builtin(command_text)
+        # @bot 的消息下发不了时要交给插件(message_blocked)
+        notify_at = (at_me or at_in_text) and plugins.has_hook("message_blocked")
 
-        # 未启用的群不建映射不落库, 只放行内置指令(启用流程要用)和引用 bot 自己
-        # 消息的(追问/撤回); 群友互引不算.
-        if not self.peer_enabled("group", group_openid) and builtin is None and not await self._quotes_own_message(data):
+        # 未启用的群不建映射不落库, 只放行内置指令(启用流程要用)、引用 bot 自己消息的
+        # (追问/撤回)和要交给插件的 @bot; 群友互引不算.
+        if (not self.peer_enabled("group", group_openid) and builtin is None
+                and not notify_at and not await self._quotes_own_message(data)):
             if at_me:
                 self.note_drop(f"群 {group_openid[:12]}…", "群未启用, 被 @ 也不响应")
             return False
@@ -1660,10 +1698,14 @@ class BotInstance:
             self.appid, "group", group_openid, group_virtual, user_virtual,
             qq_msg_id, segments, sender, ts, msg_idx=self._msg_idx_of(data),
         )
+        event = ob_events.group_message_event(
+            self.self_id, group_virtual, user_virtual, mid, segments, sender, ts,
+        )
 
         # 已落库, 往后一律 return True
-        if not await self._group_gate(group_openid, command_text):
+        if not await self._group_gate(group_openid, command_text, recheck=notify_at):
             self.note_drop(f"群 {group_virtual}", "群不合规(需开启主动消息/全量接收), 静默")
+            await self._notify_blocked("noncompliant", "group", group_openid, mid, event)
             return True
 
         quoted_mid = int(reply["data"]["id"]) if reply else 0
@@ -1684,15 +1726,15 @@ class BotInstance:
 
         if not self.peer_enabled("group", group_openid):
             self.note_drop(f"群 {group_virtual}", "群未启用")
+            await self._notify_blocked("not_enabled", "group", group_openid, mid, event)
             return True
         if self.quota_blocked("group", group_openid):
             # 日配额耗尽: 回了也发不出去, 不下发(见 core/quota.py)
             self.note_drop(f"群 {group_virtual}", "主动消息配额用完, 静默中")
+            await self._notify_blocked("quota", "group", group_openid, mid, event)
             return True
 
-        await self.emit(ob_events.group_message_event(
-            self.self_id, group_virtual, user_virtual, mid, segments, sender, ts,
-        ))
+        await self.emit(event)
         return True
 
     async def _on_c2c_message(self, data: dict) -> None:
@@ -1765,13 +1807,15 @@ class BotInstance:
             ):
                 return
 
+        event = ob_events.private_message_event(
+            self.self_id, user_virtual, mid, segments, sender, ts,
+        )
         if not self.peer_enabled("private", user_openid):
             self.note_drop(f"私聊 {user_virtual}", "用户在黑名单")
+            await self._notify_blocked("not_enabled", "private", user_openid, mid, event)
             return
 
-        await self.emit(ob_events.private_message_event(
-            self.self_id, user_virtual, mid, segments, sender, ts,
-        ))
+        await self.emit(event)
 
     async def _on_group_add_robot(self, data: dict) -> None:
         ts = _parse_ts(data.get("timestamp"))

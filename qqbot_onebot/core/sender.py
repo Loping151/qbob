@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import itertools
 import json
 import logging
@@ -192,6 +193,12 @@ _SESSION_CODES = (URL_BLOCK_CODES | RATE_LIMIT_CODES | PROACTIVE_DENIED_CODES
 def _beijing_day() -> str:
     # 平台说「每天 1 次(自然日)」, 按北京时间算
     return datetime.now(BEIJING).strftime("%Y-%m-%d")
+
+
+# 只许被动回复(插件 message_blocked 钩子的 ctx.reply): 拿不到凭据就不发, 不落到主动消息.
+# 用上下文变量是为了让降级重发、撤回提示这些嵌套发送都受同一约束
+_PASSIVE_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "passive_only", default=False)
 
 
 # 指令标签(input 填入输入框 / enter 直接发送), 只在 markdown 里生效
@@ -1215,12 +1222,23 @@ class Sender:
     # ---------------- 发送 ----------------
 
     async def send(self, chat_type: str, peer_openid: str, message,
-                   text_image: bool = True, wakeup: bool = False) -> int:
+                   text_image: bool = True, wakeup: bool = False,
+                   passive_only: bool = False) -> int:
         """发送一条 OneBot 消息, 返回首条物理消息的 mid.
 
         text_image=False 时不跑 payload_out 插件(内置指令要保持原样).
         wakeup=True 按互动召回消息发(仅私聊, 见 _send_one).
+        passive_only=True 只用被动回复凭据, 没有就回 1503 不发; 也不受群合规闸
+            (被动回复在没开主动消息的群里也能发), 给插件回复下发不了的消息用.
         """
+        token = _PASSIVE_ONLY.set(passive_only)
+        try:
+            return await self._send(chat_type, peer_openid, message, text_image, wakeup)
+        finally:
+            _PASSIVE_ONLY.reset(token)
+
+    async def _send(self, chat_type: str, peer_openid: str, message,
+                    text_image: bool, wakeup: bool) -> int:
         if wakeup and chat_type != "private":
             raise SendError(1400, "is_wakeup 只用于私聊")
         message = normalize_message(message)
@@ -1237,10 +1255,11 @@ class Sender:
             isinstance(seg, dict) and seg.get("type") in ("forward", "node")
             for seg in normalize_message(message))
 
-        # 出站合规闸: 不合规群一律不发(与入站静默同一口径)
+        # 出站合规闸: 不合规群一律不发(与入站静默同一口径); 只走被动回复的不拦
+        compliant = True
         if chat_type == "group":
-            state = await self.bot.group_state(peer_openid, reason="outbound")
-            if not state.compliant:
+            compliant = (await self.bot.group_state(peer_openid, reason="outbound")).compliant
+            if not compliant and not _PASSIVE_ONLY.get():
                 raise SendError(1503, "该群未开启主动消息+全量消息, 出站静默")
 
         peer_virtual = await self.bot.virtual_for_peer(chat_type, peer_openid)
@@ -1342,8 +1361,10 @@ class Sender:
                 await self._append_recall_hint(
                     chat_type, peer_openid, peer_virtual, first_mid,
                     recall_hint_for(role))
-            await self._report_self(chat_type, peer_openid, peer_virtual,
-                                    first_mid, recorded)
+            if compliant:
+                # 不合规群对后端全静默, 发进去的回复也不回报
+                await self._report_self(chat_type, peer_openid, peer_virtual,
+                                        first_mid, recorded)
             return first_mid
 
     def _check_repeat(self, chat_type: str, peer_openid: str,
@@ -1640,6 +1661,8 @@ class Sender:
                              if chat_type == "private" else 0),
             )
         proactive = slot is None and not wakeup   # 只有主动消息吃日配额
+        if proactive and _PASSIVE_ONLY.get():
+            raise SendError(1503, "没有可用的被动回复凭据(只许被动回复)")
         if slot is not None:
             credential, seq, kind = slot
             # 事件凭据用 event_id 字段(不吃主动配额, 群里会自动 @ 触发者)
