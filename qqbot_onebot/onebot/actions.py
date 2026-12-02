@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from .. import __version__
 from ..core import avatars, cdnkeys
 from ..core.sender import POKE_TEXT, SendError
-from ..qq.api import REMOVE_DENIED_CODES, QQApiError
+from ..qq.api import RECALL_GONE_CODES, REMOVE_DENIED_CODES, QQApiError
 from .segments import emoji_of, segments_to_cq
 
 if TYPE_CHECKING:
@@ -219,6 +219,9 @@ async def delete_msg(bot: "BotInstance", params: dict) -> dict:
                 await bot.api.recall_c2c_message(peer_openid, qq_msg_id)
             recalled += 1
         except QQApiError as exc:
+            if exc.code in RECALL_GONE_CODES:
+                recalled += 1
+                continue
             # 40064004: 超过 2 分钟不可撤回
             if first_error is None:
                 first_error = exc

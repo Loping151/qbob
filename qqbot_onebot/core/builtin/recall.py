@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import time
 
-from ...qq.api import QQApiError
+from ...qq.api import RECALL_GONE_CODES, QQApiError
 from ..sender import RECALL_HINT_MARK
 from .base import CommandContext, reply_hook
 
@@ -81,7 +81,9 @@ async def on_recall_request(ctx: CommandContext) -> bool:
                     row["peer_openid"], row["qq_msg_id"])
             done += 1
         except QQApiError as exc:
-            if exc.code == CODE_TOO_OLD:
+            if exc.code in RECALL_GONE_CODES:      # 已被别人撤或撤过: 同样算撤回了
+                done += 1
+            elif exc.code == CODE_TOO_OLD:
                 too_old += 1
             elif exc.code == CODE_NO_PERMISSION:
                 denied += 1

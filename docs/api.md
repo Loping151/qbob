@@ -67,6 +67,8 @@
   `media://` 引用(可原样再发), 合并转发节点里的也一样, 不回传原始 base64。
 - 按钮点击: `notice_type = "qqbot_interaction"`, 字段 `interaction_id`、`data`(平台原样)、
   `chat_type`、`scene`、`group_id`、`user_id`。本服务已替你回执平台。
+  用户在 bot 资料页开关私聊主动消息也走这个通知(`data.resolved.authorize_data`, 开着带 `switch: true`),
+  本服务据此更新该用户能不能收主动消息。
 
 ## OneBot HTTP API
 
@@ -172,7 +174,7 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 |---|---|---|
 | `send_msg` / `send_group_msg` / `send_private_msg` | ✅ | 见下方消息段; 被动回复/主动消息自动选择: 群里 60 分钟内的消息都能当被动回复的凭据(每条 5 次), 私聊 60 分钟(每条 4 次), 私聊没有自己的凭据时借对方 60 分钟内在群里发的消息(次数与群内回复共用), 都没有才发主动消息。私聊可加 `is_wakeup: true` 按官方的互动召回消息发: 用户主动找过 bot 之后的 30 天内, 当天 / 1-3 天 / 3-7 天 / 7-30 天四个周期各能发一条; 不用被动回复名额, 发不发得出由平台判。群聊带它、或消息要拆成多条时回 1400(一个周期只收一条), 不发 |
 | `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 降级 | 群聊转为一页网页, 群里发一张「聊天记录」卡片, 经腾讯文档跳转打开(插件「合并转发转网页」; 关掉跳转则默认发链接)。私聊、插件关闭、没有可用网页地址、或不含媒体的兑换码类内容时逐条发送 |
-| `delete_msg` | ✅ | 撤回; 一条消息被拆成多条时整批撤。bot 非群管时仅 2 分钟内 |
+| `delete_msg` | ✅ | 撤回; 一条消息被拆成多条时整批撤。bot 非群管时仅 2 分钟内。消息已被群里别人撤回、或之前撤过, 也按成功算 |
 | `get_msg` / `get_forward_msg` | ✅ | 读本地记录(默认保留 7 天) |
 | `get_group_msg_history` / `get_friend_msg_history` | ✅ | 同上 |
 | `get_login_info` / `get_status` / `get_version_info` | ✅ | |

@@ -55,6 +55,8 @@ REMOVE_DENIED_CODES = {
 INVALID_CREDENTIAL_CODES = {100016, 100007}
 # "bot 已死": 11265 已封禁. 11254 只是单个接口被封, 不算
 FATAL_BOT_CODES = {11265}
+# 撤回时消息已经不在: 40064009 被其他成员撤回 / 40064010 本 bot 撤回过. 结果已达成, 按撤回成功算
+RECALL_GONE_CODES = {40064009, 40064010}
 # 禁言到期补偿秒数(接口往返约 2 秒)
 MUTE_LATENCY_PAD = 2
 

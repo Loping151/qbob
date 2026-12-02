@@ -81,6 +81,8 @@ PASSIVE_EXPIRED_CODES = {40034128, 40034005, 304103,
                          40034024, 40034025, 40034026, 40034027, 40034031}
 # 其中按超时(或次数)拒的: 同一会话里更早的消息凭据也不必再试
 PASSIVE_TIMEOUT_CODES = {40034128, 40034005, 40034031}
+# 该事件不支持回复消息: 按事件类认定(见 MessageStore.revoke_reply_slot)
+EVENT_NO_REPLY_CODE = 40034027
 # bot 在该群已无资格说话: 不重试, 复查群状态(确认不在群即自动禁用).
 # 11293 机器人非群成员 / 11255 无效群 openid 表外, 发送与上传都会报
 NOT_IN_GROUP_CODES = {40054003, 40034101, 11293, 11255}
@@ -1594,13 +1596,17 @@ class Sender:
             logger.info("[%s] 群消息凭据用于私聊被拒(%s %s), 改走主动",
                         self.bot.appid, exc.code, exc.message)
             return None
-        ts = await self.bot.store.revoke_reply_slot(
+        ts, event_type, learned = await self.bot.store.revoke_reply_slot(
             self.bot.appid, slot,
-            chat=(chat_type, peer_openid) if exc.code in PASSIVE_TIMEOUT_CODES else None)
+            chat=(chat_type, peer_openid) if exc.code in PASSIVE_TIMEOUT_CODES else None,
+            no_reply=exc.code == EVENT_NO_REPLY_CODE)
         logger.info("[%s] 被动凭据被拒(%s %s): %s 第 %d 次%s, 作废后重发",
                     self.bot.appid, exc.code, exc.message,
-                    "事件" if kind == "event" else "消息", seq,
+                    f"事件 {event_type or '(类型未知)'}" if kind == "event" else "消息", seq,
                     f", 收到已 {int(time.time()) - ts} 秒" if ts else "")
+        if learned:
+            logger.warning("[%s] %s 的 event_id 平台不让回复: 同类凭据全部作废, 以后不再记",
+                           self.bot.appid, event_type)
         return _ACQUIRE
 
     async def _send_one(
@@ -1799,6 +1805,8 @@ class Sender:
                     f"qq api error {exc.code}: {exc.message}",
                 ) from exc
         self.bot.note_sent(chat_type, peer_openid, proactive)
+        if slot is not None and slot[2] == "event":
+            await self.bot.store.note_event_reply_ok(self.bot.appid, slot[0])
         qq_id = str(resp.get("id") or resp.get("message_id")
                     or f"unknown-{int(time.time())}")
         ref_idx = str((resp.get("ext_info") or {}).get("ref_idx", ""))

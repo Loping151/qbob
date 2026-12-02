@@ -2017,6 +2017,7 @@ class BotInstance:
         if user_openid:
             fields["user_id"] = await self.idmap.to_virtual(
                 self.appid, "user", user_openid)
+        await self._on_authorize(data, group_openid, user_openid)
         # 回执照发, 但下发与消息路径同一名单口径
         if group_openid:
             if not self.peer_enabled("group", group_openid):
@@ -2025,6 +2026,19 @@ class BotInstance:
             return
         await self.emit(ob_events.notice_event(
             self.self_id, "qqbot_interaction", ts, **fields))
+
+    async def _on_authorize(self, data: dict, group_openid: str, user_openid: str) -> None:
+        """用户在 bot 资料页开关私聊主动消息: 平台推 type=18 互动事件(scope=c2c_push),
+        不推 C2C_MSG_RECEIVE/REJECT. 开着带 switch: true, 关掉时不带 switch(实测)."""
+        resolved = (data.get("data") or {}).get("resolved") or {}
+        authorize = resolved.get("authorize_data")
+        if (not isinstance(authorize, dict) or authorize.get("scope") != "c2c_push"
+                or group_openid or not user_openid):
+            return
+        allowed = authorize.get("switch") is True
+        await self._set_proactive_flag("private", user_openid, allowed)
+        logger.info("[%s] 用户 %s… 在资料页%s了私聊主动消息", self.appid,
+                    user_openid[:8], "打开" if allowed else "关闭")
 
     async def _on_subscribe_status(self, data: dict) -> None:
         """订阅消息状态变更: OneBot 无对应语义, 记账即可."""

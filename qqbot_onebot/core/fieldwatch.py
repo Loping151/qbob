@@ -86,12 +86,12 @@ SCHEMAS: dict[str, dict] = {
     "INTERACTION_CREATE": {
         **_leaf("id", "type", "scene", "chat_type", "timestamp", "guild_id",
                 "channel_id", "user_openid", "group_openid", "group_member_openid",
-                "version", "application_id"),
+                "version", "application_id", "union_openid"),
         "data": {**_leaf("type"), "resolved": {
             **_leaf("button_data", "button_id", "user_id", "feature_id", "message_id",
                     "feedback_opt", "checked", "action"),
             "message_scene": _leaf("ext"),
-            "authorize_data": _leaf("opt_scene", "scope"),
+            "authorize_data": _leaf("opt_scene", "scope", "switch"),   # switch 实测(开=true, 关=不带)
         }},
     },
     "SUBSCRIBE_MESSAGE_STATUS": {

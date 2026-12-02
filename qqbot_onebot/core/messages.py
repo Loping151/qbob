@@ -1,6 +1,6 @@
 """消息存储与被动回复台账.
 
-主动消息限量, 优先被动回复: 群聊每条 msg_id 5 分钟内可回 5 条, 单聊 60 分钟内 4 条,
+主动消息限量, 优先被动回复: 群聊每条 msg_id 60 分钟内可回 5 条, 单聊 60 分钟内 4 条,
 同一 msg_id 的多条回复用递增 msg_seq 区分. OneBot message_id 为 int32 自增, 起点随机.
 """
 
@@ -27,6 +27,13 @@ MID_BLOCK = 200   # 每次预留多少个 id(减少写库次数)
 # 按 qq_msg_id 找入站消息时的时间窗(走 idx_msg_ts): 重推 / @ 副本带的是同一个平台时间戳,
 # 只在事件缺 timestamp、ts 取了本地时钟时才会有偏差
 SEEN_TS_SLACK = 120
+# 发送接口文档写明 event_id 能回复的事件. 别的事件(入群欢迎用的 GROUP_MEMBER_ADD 等)也记作凭据,
+# 平台回 40034027「该事件不支持回复」且这类事件从没回成过, 就认定整类不行: 同类凭据作废, 以后不记
+EVENT_REPLY_DOCUMENTED = {
+    "group": frozenset({"INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE"}),
+    "private": frozenset({"INTERACTION_CREATE", "C2C_MSG_RECEIVE", "FRIEND_ADD"}),
+}
+EVENT_TYPES_KV = "passive_event_types"   # {"ok": [...], "no_reply": [...]}, 元素 "群/私聊:事件名"
 
 
 MAX_FIELD_CHARS = 512   # 单字段截断长度(base64 图片可达几 MB)
@@ -93,8 +100,19 @@ class MessageStore:
         self._mid_next = 0
         self._mid_reserved = 0
         self._lock = asyncio.Lock()
+        # 事件凭据按类学到的结论, 键 "group:GROUP_MEMBER_ADD"
+        self._event_ok: set[str] = set()
+        self._event_no_reply: set[str] = set()
 
     async def load(self) -> None:
+        raw = await self.db.kv_get(EVENT_TYPES_KV)
+        if raw:
+            try:
+                learned = json.loads(raw)
+                self._event_ok = set(learned.get("ok") or [])
+                self._event_no_reply = set(learned.get("no_reply") or [])
+            except (ValueError, AttributeError):
+                logger.warning("事件凭据结论读不出, 从头学: %r", raw[:200])
         stored = await self.db.kv_get("mid_next")
         if stored is None:
             self._mid_next = MID_MIN + secrets.randbelow(10**9)
@@ -235,7 +253,7 @@ class MessageStore:
         event_id: str, event_type: str = "", ts: int | None = None,
     ) -> None:
         """记下通知事件的 event_id 作被动凭据(如入群欢迎, 不占主动配额)."""
-        if not event_id:
+        if not event_id or f"{chat_type}:{event_type}" in self._event_no_reply:
             return
         ts = ts or int(time.time())
         window = GROUP_EVENT_WINDOW if chat_type == "group" else C2C_PASSIVE_WINDOW
@@ -248,21 +266,62 @@ class MessageStore:
              ts, ts + window, budget),
         )
 
+    async def _save_event_types(self) -> None:
+        await self.db.kv_set(EVENT_TYPES_KV, json.dumps(
+            {"ok": sorted(self._event_ok), "no_reply": sorted(self._event_no_reply)},
+            ensure_ascii=False))
+
+    async def note_event_reply_ok(self, bot_appid: str, event_id: str) -> None:
+        """事件凭据回复成功: 记下这类事件能回复, 以后单个被拒也不整类作废."""
+        row = await self.db.fetchone(
+            "SELECT chat_type, event_type FROM passive_events"
+            " WHERE bot_appid=? AND event_id=? LIMIT 1", (bot_appid, event_id))
+        if row is None or not row["event_type"]:
+            return
+        key = f"{row['chat_type']}:{row['event_type']}"
+        if key in self._event_ok:
+            return
+        self._event_ok.add(key)
+        self._event_no_reply.discard(key)
+        await self._save_event_types()
+        logger.info("事件凭据 %s 回复成功, 记为能回复", key)
+
     async def revoke_reply_slot(self, bot_appid: str, slot: tuple,
-                                chat: tuple[str, str] | None = None) -> int:
+                                chat: tuple[str, str] | None = None,
+                                no_reply: bool = False) -> tuple[int, str, bool]:
         """平台拒了这个被动凭据(过期/无效/该事件不能回复): 作废, 之后不再选它.
 
-        返回凭据的时间戳(事件凭据、找不到时为 0).
+        返回 (凭据的时间戳, 事件名, 是否刚认定整类不能回复); 消息凭据事件名为空, 找不到时时间戳为 0.
         chat=(chat_type, peer_openid): 平台是按超时拒的, 该会话里更早的消息凭据必然也超时,
         一并作废, 免得一条条试到头.
+        no_reply: 平台说该事件不支持回复(40034027). 文档没写能回复、也没回成过的事件类,
+        同类凭据(所有 bot)一并作废, 以后不再记; 文档写了的或回成过的只作废这一个.
         """
         credential, _, kind = slot
         if kind == "event":
+            learned = False
             async with self._lock:
+                row = await self.db.fetchone(
+                    "SELECT chat_type, event_type, ts FROM passive_events"
+                    " WHERE bot_appid=? AND event_id=? LIMIT 1", (bot_appid, credential))
                 await self.db.execute(
                     "UPDATE passive_events SET expire=0 WHERE bot_appid=? AND event_id=?",
                     (bot_appid, credential))
-            return 0
+                if row is None:
+                    return 0, "", False
+                event_type, chat_type = row["event_type"], row["chat_type"]
+                key = f"{chat_type}:{event_type}"
+                if (no_reply and event_type and key not in self._event_ok
+                        and event_type not in EVENT_REPLY_DOCUMENTED.get(chat_type, ())):
+                    await self.db.execute(
+                        "UPDATE passive_events SET expire=0"
+                        " WHERE chat_type=? AND event_type=? AND expire > 0",
+                        (chat_type, event_type))
+                    if key not in self._event_no_reply:
+                        self._event_no_reply.add(key)
+                        learned = True
+                        await self._save_event_types()
+            return row["ts"], event_type, learned
         # 凭据只会取自窗口内的入站消息(passive_expire = ts + 窗口), 按时间窗定位
         since = int(time.time()) - max(GROUP_PASSIVE_WINDOW, C2C_PASSIVE_WINDOW) - SEEN_TS_SLACK
         async with self._lock:
@@ -280,7 +339,7 @@ class MessageStore:
                     " WHERE bot_appid=? AND chat_type=? AND peer_openid=?"
                     " AND ts BETWEEN ? AND ? AND direction='in' AND passive_expire > 0",
                     (bot_appid, chat[0], chat[1], since, row["ts"]))
-        return row["ts"] if row is not None else 0
+        return (row["ts"] if row is not None else 0), "", False
 
     async def acquire_reply_slot(
         self,

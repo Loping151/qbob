@@ -1516,7 +1516,7 @@ def build_router() -> APIRouter:
                 raise HTTPException(
                     status_code=403,
                     detail="群主和管理员的消息撤不了")
-        from ..qq.api import QQApiError  # noqa: PLC0415
+        from ..qq.api import RECALL_GONE_CODES, QQApiError  # noqa: PLC0415
 
         # 一条逻辑消息可能拆成多条平台消息, 同 delete_msg 按 batch_mid 整批撤
         targets = [record]
@@ -1540,6 +1540,9 @@ def build_router() -> APIRouter:
                         target["peer_openid"], target["qq_msg_id"])
                 recalled += 1
             except QQApiError as exc:
+                if exc.code in RECALL_GONE_CODES:     # 已被别人撤或撤过: 同样算撤回了
+                    recalled += 1
+                    continue
                 if first_error is None:
                     first_error = exc
         if not recalled and first_error is not None:
