@@ -21,6 +21,8 @@ RECV_LABELS = {
     "mention_and_context": "@及上下文",
 }
 ROLE_LABELS = {"owner": "群主", "admin": "管理员", "member": "普通成员"}
+ADMIN_PERM_LABELS = {"remove_member": "移除成员", "recall_others_message": "撤回他人消息",
+                     "at_all_members": "@全体成员"}
 
 
 def role_label(role: str) -> str:
@@ -110,6 +112,11 @@ async def cmd_info(ctx: CommandContext) -> bool:
             lines.append("状态来源: 接口暂不可用，按推断判定")
         lines.append("Bot角色: "
                      + (role_label(state.bot_role) if state.bot_role else "未知"))
+        if state.bot_role in ("admin", "owner"):
+            closed = [label for perm, label in ADMIN_PERM_LABELS.items()
+                      if not state.admin_perms.get(perm, True)]
+            if closed:
+                lines.append("群主未开放: " + "、".join(closed))
         whitelisted = bot.access.allowed(bot.appid, "white", "group",
                                          ctx.peer_openid)
         lines.append(f"白名单: {'已启用' if whitelisted else '未启用'}")

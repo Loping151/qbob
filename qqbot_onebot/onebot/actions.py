@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("qqbot.actions")
 
 Handler = Callable[["BotInstance", dict], Awaitable[dict]]
+
+NOTICE_PAGE_SIZE = 50         # 群公告接口单页上限
+NOTICE_PAGES_MAX = 4
+CODE_NO_API_ACCESS = 11253    # 应用无接口访问权限(接口只对白名单 bot 开放)
 _REGISTRY: dict[str, Handler] = {}
 
 
@@ -433,11 +437,20 @@ async def get_group_info(bot: "BotInstance", params: dict) -> dict:
     group_openid = _resolve_group(bot, params)
     if group_openid is None:
         return failed(1404, f"unknown group_id {virtual}")
-    name, member_num = "", 0
+    name, member_num, owner_virtual = "", 0, 0
     try:
         info = await bot.api.group_info(group_openid)
         name = str(info.get("group_name", ""))
         member_num = _int_of(info.get("group_member_num"))
+        owner_openid = str(info.get("owner_openid") or "")
+        if owner_openid:
+            owner_virtual = await bot.idmap.to_virtual(bot.appid, "user", owner_openid)
+            # 成员缓存里的角色来自各人发的消息, 群主没说过话也认得出
+            await bot.db.execute(
+                "UPDATE group_members SET role='owner' WHERE bot_appid=?"
+                " AND group_openid=? AND user_openid=?",
+                (bot.appid, group_openid, owner_openid),
+            )
         if name:
             await bot.idmap.to_virtual(bot.appid, "group", group_openid, nickname=name)
         # 缓存人数给 get_group_list 用
@@ -452,7 +465,7 @@ async def get_group_info(bot: "BotInstance", params: dict) -> dict:
         name = entry.nickname if entry else ""
     return ok({"group_id": virtual, "group_name": name or f"群{virtual}",
                "group_memo": "", "group_create_time": 0, "group_level": 0,
-               "member_count": member_num,
+               "member_count": member_num, "owner_id": owner_virtual,
                # TODO(qq-official): 平台无群容量; 拿人数充数会让插件误判群满
                "max_member_count": 0})
 
@@ -494,7 +507,7 @@ def _no_cache(params: dict) -> bool:
 
 async def _self_member_role(bot: "BotInstance", group_openid: str,
                             force: bool = False) -> tuple[str, int]:
-    """bot 在该群的 (角色, 入群时间). 提权/降权平台不推事件, 缓存超过
+    """bot 在该群的 (角色, 入群时间). 角色变更事件未必推得到, 缓存超过
     ROLE_FRESH_SECONDS 或 force(插件传 no_cache)就刷一次 bot_state."""
     state = await bot.role_fresh_state(group_openid, force, reason="member-info")
     join_time = 0
@@ -724,8 +737,50 @@ async def set_group_portrait(bot: "BotInstance", params: dict) -> dict:
 
 @action("_get_group_notice", "get_group_notice")
 async def get_group_notice(bot: "BotInstance", params: dict) -> dict:
-    # TODO(qq-official): 无群公告接口 -> 空列表
-    return ok([])
+    """群公告与入群须知(type=instruction, 排最前), 新的在前; 最多取 NOTICE_PAGES_MAX 页."""
+    group_openid = _resolve_group(bot, params)
+    if group_openid is None:
+        return failed(1404, f"unknown group_id {params.get('group_id')}")
+    from datetime import datetime  # noqa: PLC0415
+    notices: list[dict] = []
+    cursor = ""
+    for _ in range(NOTICE_PAGES_MAX):
+        try:
+            page = await bot.api.group_announces(group_openid, cursor, NOTICE_PAGE_SIZE)
+        except QQApiError as exc:
+            if exc.code == CODE_NO_API_ACCESS and not notices:
+                return ok([])
+            raise
+        items = page.get("announces") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            publisher = str(item.get("publisher_openid") or "")
+            try:
+                publish_time = int(datetime.fromisoformat(
+                    str(item.get("publish_time") or "")).timestamp())
+            except ValueError:
+                publish_time = 0
+            images = [{"id": str(url), "height": "0", "width": "0"}
+                      for url in item.get("images") or []]
+            notices.append({
+                "notice_id": "",
+                "sender_id": (await bot.idmap.to_virtual(bot.appid, "user", publisher)
+                              if publisher else 0),
+                "publish_time": publish_time,
+                # images 是 go-cqhttp 的键, image 是 NapCat 的; id 放图片直链
+                "message": {"text": str(item.get("content") or ""),
+                            "image": images, "images": images},
+                "sender_name": str(item.get("publisher_name") or ""),
+                "pinned": bool(item.get("pinned")),
+                "read_count": _int_of(item.get("read_count")),
+                "type": str(item.get("type") or "announcement"),
+            })
+        cursor = str(page.get("next_cursor") or "")
+        # 实测: 取完了 next_cursor 也可能不为空(再翻是空页), 所以不满一页就停
+        if not cursor or len(items) < NOTICE_PAGE_SIZE:
+            break
+    return ok(notices)
 
 
 @action("_send_group_notice", "send_group_notice", "_del_group_notice",

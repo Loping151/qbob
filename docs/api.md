@@ -180,8 +180,9 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 | `get_login_info` / `get_status` / `get_version_info` | ✅ | |
 | `get_stranger_info` | ✅ | 只有昵称, 其余字段为空。私聊过的用户按官方用户资料接口取最新昵称(缓存 10 分钟, `no_cache` 强制刷新) |
 | `get_friend_list` | 降级 | 消息保留期内私聊过的用户 |
-| `get_group_info` | ✅ | 官方接口: 群名、人数 |
-| `get_group_at_all_remain` | ✅ | 今天还能否 @全体: bot 是群管且当天没用过为 1, 否则 0 |
+| `get_group_info` | ✅ | 官方接口: 群名、人数, 另带 `owner_id`(群主, 查不到为 0) |
+| `_get_group_notice` / `get_group_notice` | ✅ | 群公告与入群须知(新的在前, 入群须知排最前), 最多 200 条。每条 `sender_id` / `publish_time` / `message.text` / `message.images[].id`(图片直链, `message.image` 同内容), 另带 `sender_name` / `pinned` / `read_count` / `type`(`announcement` 公告, `instruction` 入群须知); `notice_id` 为空。bot 没有该接口权限时返回空列表 |
+| `get_group_at_all_remain` | ✅ | 今天还能否 @全体: bot 是群管、群主没关掉机器人的「@全体成员」权限且当天没用过为 1, 否则 0 |
 | `get_group_list` | 降级 | 见过且已启用的群 |
 | `get_group_member_info` | 降级 | bot 自己的角色走官方接口(缓存 5 分钟, `no_cache` 强制刷新, 同群 30 秒内只查一次); 其他成员来自发言缓存 |
 | `get_group_member_list` | 降级 | 近 90 天发言过的成员, 最近发言的在前 |
@@ -196,7 +197,7 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 | `group_poke` / `friend_poke` / `send_poke` | 降级 | 发一条「@对方 戳了戳你」 |
 | `set_msg_emoji_like` | 降级 | 引用那条消息回一个 emoji |
 | `mark_msg_as_read` 等已读类 / `set_restart` / `clean_cache` | 降级 | 直接返回成功 |
-| `get_group_honor_info` / `get_essence_msg_list` / `get_group_essence` / `_get_group_notice` / `get_group_system_msg` / 群文件列表类 / `get_online_clients` | 降级 | 返回空数据 |
+| `get_group_honor_info` / `get_essence_msg_list` / `get_group_essence` / `get_group_system_msg` / 群文件列表类 / `get_online_clients` | 降级 | 返回空数据 |
 | `get_additional_user_detail` / `get_additional_group_detail` | ✅ | 扩展: 头像地址与真实 openid, 见[扩展动作](#扩展动作) |
 | `set_group_whole_ban` / `set_group_admin` / `set_group_card` / `set_group_name` / `set_group_leave` / `set_group_special_title` / `set_group_portrait` / 匿名类 | 无法实现 | |
 | 群公告写 / 精华消息写 / 群文件管理 | 无法实现 | |
@@ -230,6 +231,7 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 | `group_increase` / `group_decrease` | ✅ | bot 入群/退群、成员入群/退群。bot 退群(`kick_me`)下发后该群自动禁用, 重新拉进群要再 `启用` |
 | `friend_add` | ✅ | 用户添加 bot |
 | `request.group.add` | ✅ | 入群申请 |
+| `group_admin` | ✅ | 成员被设为/取消管理员(`set` / `unset`); 平台文档只说 bot 自己的角色变了才推 |
 | 按钮点击 | ✅ | 私有 notice `qqbot_interaction` |
 | 撤回、戳一戳、禁言、群名片变更等通知 | 无法实现 | 平台不推送 |
 

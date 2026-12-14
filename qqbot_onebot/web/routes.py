@@ -1309,17 +1309,19 @@ def build_router() -> APIRouter:
         # 被引用消息的摘要, 一次查回
         quotes = await _quote_previews(manager, quoted_ids) if quoted_ids else {}
         await _fill_forward_previews(manager, appid, view)
-        # bot 在群里的角色(决定能否撤回他人/禁言). 进会话时强刷: 提升管理员平台
-        # 不推事件, 缓存会一直停在旧值; 翻页/轮询走缓存.
-        bot_role = ""
+        # bot 在群里的角色与群主没开放的权限项(决定能否撤回他人/禁言/移出). 进会话时强刷:
+        # 角色变更事件未必推得到, 缓存会一直停在旧值; 翻页/轮询走缓存.
+        bot_role, closed_perms = "", []
         if chat_type == "group":
             live = manager.get_bot(appid)
             if live is not None:
                 bot_role = await live.group_role(
                     openid, force=not before and not after)
+                closed_perms = await live.group_closed_perms(openid)
         return {"items": items, "has_more": has_more, "quotes": quotes,
                 "forwards": view.forwards,
-                "bot_role": bot_role, "peer_name": peer_name,
+                "bot_role": bot_role, "bot_closed_perms": closed_perms,
+                "peer_name": peer_name,
                 "next_before": rows[limit - 1]["mid"] if has_more and rows else 0}
 
     def _name_lookup(manager):
@@ -1512,6 +1514,10 @@ def build_router() -> APIRouter:
                 raise HTTPException(
                     status_code=403,
                     detail="撤回他人消息需要 Bot 是群管理员，请先设置后重试")
+            if not await bot.group_can(record["peer_openid"], "recall_others_message"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="群主没给机器人开「撤回他人消息」权限")
             if _sender_role(record) in ("owner", "admin"):
                 raise HTTPException(
                     status_code=403,

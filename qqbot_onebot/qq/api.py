@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from urllib.parse import urlencode
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -338,7 +339,8 @@ class QQApiClient:
     async def group_info(self, group_openid: str) -> dict:
         """GET /v2/groups/{group_openid}/info ->
         group_openid, group_name, group_finger_memo, group_class_text,
-        group_tags[], group_member_num."""
+        group_tags[], group_member_num, union_group_openid, owner_openid(群主),
+        owner_union_openid."""
         data = await self.request("GET", f"/v2/groups/{group_openid}/info")
         if isinstance(data.get("data"), dict):
             data = data["data"]
@@ -434,7 +436,9 @@ class QQApiClient:
 
         响应: member_openid, joined_at(RFC3339), allow_proactive_msg(bool),
         recv_msg_setting('all'|'only_mention'|'mention_and_context'),
-        member_role('member'|'admin'|'owner').
+        member_role('member'|'admin'|'owner'),
+        admin_permissions([{permission, group_authorized}], 群主给的管理权限项:
+        remove_member / recall_others_message / at_all_members; bot 不是群管时也返回).
         """
         data = await self.request("GET", f"/v2/groups/{group_openid}/bot_state")
         if isinstance(data.get("data"), dict):
@@ -445,6 +449,22 @@ class QQApiClient:
             "recv_msg_setting": str(data.get("recv_msg_setting", "only_mention")),
             "member_role": str(data.get("member_role", "member")),
         }
+
+    async def group_announces(self, group_openid: str, cursor: str = "",
+                              limit: int = 50) -> dict:
+        """群公告列表 GET /v2/groups/{group_openid}/announces (30 QPS, 单页最多 50).
+
+        响应: announces[{content, publish_time(RFC3339), pinned, publisher_openid,
+        publisher_name, read_count, images[url], type('announcement'|'instruction'
+        入群须知, 只在首页且排最前)}], next_cursor(文档: 空 = 没有更多; 实测取完了
+        也可能给非空值, 再翻是空页).
+        """
+        query = urlencode({"cursor": cursor, "limit": limit})
+        data = await self.request(
+            "GET", f"/v2/groups/{group_openid}/announces?{query}")
+        if isinstance(data.get("data"), dict):
+            data = data["data"]
+        return data
 
     async def gateway_url(self) -> str:
         data = await self.request("GET", "/gateway")

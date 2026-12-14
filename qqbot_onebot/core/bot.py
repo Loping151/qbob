@@ -21,7 +21,7 @@ import re
 import time
 from collections import deque
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -93,6 +93,27 @@ STATE_SWEEP_MAX = 50
 # group_openid, 及发送侧同义两个. 收到即作废该群状态 —— GROUP_DEL_ROBOT 丢了时
 # 这是唯一的自愈路径.
 GROUP_GONE_CODES = {11293, 11255, 40054003, 40034101}
+
+
+
+def _perm_items(items, flag: str) -> dict[str, bool]:
+    """平台的权限项数组 [{permission, <flag>: bool}] -> {权限项: 开关}; 形状不对的项跳过."""
+    perms: dict[str, bool] = {}
+    for item in items if isinstance(items, list) else ():
+        if (isinstance(item, dict) and isinstance(item.get("permission"), str)
+                and isinstance(item.get(flag), bool)):
+            perms[item["permission"]] = item[flag]
+    return perms
+
+
+def _load_perms(raw: str) -> dict[str, bool]:
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return ({str(k): bool(v) for k, v in data.items()}
+            if isinstance(data, dict) else {})
+
 
 # 正在处理的平台原始事件(透传用), 每个事件在自己的 task 里. sent: 已透传过
 _RAW_EVENT: ContextVar[dict | None] = ContextVar("qqbot_raw_event", default=None)
@@ -246,8 +267,15 @@ class PeerState:
     api_ok: bool = False           # 上次 bot_state 查询是否成功
     proactive_known: bool = False  # allow_proactive 是否有可信来源
     inferred_recv_all: bool = False  # 收到过非@群消息 => 该群必为"接收全部消息"
+    # 群主给 bot 的管理权限项 {权限项: 是否授权}; 空 = 没查到过. bot 是群管才用得上
+    admin_perms: dict[str, bool] = field(default_factory=dict)
     # 全局选项(manager 写入), 关掉后只开了 @ 消息的群也算合规; 全进程同一口径
     require_recv_all: ClassVar[bool] = True
+
+    def can(self, permission: str) -> bool:
+        """bot 在该群能不能用这项管理权限: 得是群管, 且群主没关掉这一项(没查到过按开着算)."""
+        return (self.bot_role in ("admin", "owner")
+                and self.admin_perms.get(permission, True))
 
     @property
     def compliant(self) -> bool:
@@ -522,6 +550,7 @@ class BotInstance:
                 row["checked_at"],
                 bool(row["api_ok"]), bool(row["proactive_known"]),
                 bool(row["inferred_recv_all"]),
+                _load_perms(row["admin_perms"]),
             )
             # 迁移补的列默认 0/空: 清零 checked_at 让开机补查一次把新列填上
             if state.checked_at > 0 and (not state.api_ok or
@@ -602,8 +631,8 @@ class BotInstance:
         await self.db.execute(
             "INSERT INTO peer_states (bot_appid, chat_type, peer_openid,"
             " allow_proactive, recv_msg_setting, bot_role, bot_openid, joined_at,"
-            " checked_at, api_ok, proactive_known, inferred_recv_all)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+            " checked_at, api_ok, proactive_known, inferred_recv_all, admin_perms)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(bot_appid, chat_type, peer_openid) DO UPDATE SET"
             " allow_proactive=excluded.allow_proactive,"
             " recv_msg_setting=excluded.recv_msg_setting,"
@@ -611,11 +640,13 @@ class BotInstance:
             " joined_at=excluded.joined_at,"
             " checked_at=excluded.checked_at, api_ok=excluded.api_ok,"
             " proactive_known=excluded.proactive_known,"
-            " inferred_recv_all=excluded.inferred_recv_all",
+            " inferred_recv_all=excluded.inferred_recv_all,"
+            " admin_perms=excluded.admin_perms",
             (self.appid, chat_type, openid, int(state.allow_proactive),
              state.recv_msg_setting, state.bot_role, state.bot_openid,
              state.joined_at, state.checked_at, int(state.api_ok),
-             int(state.proactive_known), int(state.inferred_recv_all)),
+             int(state.proactive_known), int(state.inferred_recv_all),
+             json.dumps(state.admin_perms) if state.admin_perms else ""),
         )
 
     @staticmethod
@@ -694,6 +725,7 @@ class BotInstance:
                 api_ok=True,
                 proactive_known=True,
                 inferred_recv_all=False,  # 接口权威, 清掉旧推断
+                admin_perms=_perm_items(data.get("admin_permissions"), "group_authorized"),
             )
             self._peer_states[key] = state
             await self._persist_peer_state("group", group_openid, state)
@@ -704,7 +736,7 @@ class BotInstance:
 
     async def role_fresh_state(self, group_openid: str, force: bool = False,
                                reason: str = "role-check") -> PeerState:
-        """要用 bot 角色时的群状态: 缓存太旧(或 force)就刷一次(提权/降权平台不推事件).
+        """要用 bot 角色时的群状态: 缓存太旧(或 force)就刷一次(角色变更事件未必推得到).
 
         force 给"进入会话"、插件 no_cache 这类明确要新值的调用, 仍受 30s/群 节流与全局预算.
         """
@@ -717,6 +749,23 @@ class BotInstance:
 
     async def group_role(self, group_openid: str, force: bool = False) -> str:
         return (await self.role_fresh_state(group_openid, force)).bot_role
+
+    async def group_can(self, group_openid: str, permission: str) -> bool:
+        """bot 在该群能不能用这项管理权限(remove_member / recall_others_message /
+        at_all_members), 见 PeerState.can. 是群管但缓存说群主没开这一项时先重查一次
+        (群主可能刚打开, 变更事件未必推得到), 仍受 bot_state 的节流."""
+        state = await self.role_fresh_state(group_openid)
+        if not state.can(permission) and state.bot_role in ("admin", "owner"):
+            state = await self.role_fresh_state(group_openid, force=True,
+                                                reason="perm-check")
+        return state.can(permission)
+
+    async def group_closed_perms(self, group_openid: str, force: bool = False) -> list[str]:
+        """bot 是群管时群主没开放的管理权限项(不是群管给空: 那时整套都用不了, 看角色即可)."""
+        state = await self.role_fresh_state(group_openid, force)
+        if state.bot_role not in ("admin", "owner"):
+            return []
+        return sorted(perm for perm, on in state.admin_perms.items() if not on)
 
     async def refresh_peer_state(self, chat_type: str, openid: str, reason: str) -> None:
         """发送失败(限频/权限)后的后台复查入口."""
@@ -948,6 +997,10 @@ class BotInstance:
             "FRIEND_DEL": self._on_friend_del,
             "GROUP_MSG_RECEIVE": self._on_group_msg_receive,
             "GROUP_MSG_REJECT": self._on_group_msg_reject,
+            "GROUP_BOT_PROACTIVE_MSG_CHANGE": self._on_group_proactive_change,
+            "GROUP_BOT_RECV_SCOPE_CHANGE": self._on_group_recv_scope_change,
+            "GROUP_BOT_PERMISSION_CHANGE": self._on_group_bot_permission_change,
+            "GROUP_MEMBER_ROLE_CHANGE": self._on_group_member_role_change,
             "C2C_MSG_RECEIVE": self._on_c2c_msg_receive,
             "C2C_MSG_REJECT": self._on_c2c_msg_reject,
             "GROUP_MEMBER_ADD": self._on_group_member_add,
@@ -2056,6 +2109,89 @@ class BotInstance:
         openid = data.get("group_openid", "")
         if openid:
             await self._set_proactive_flag("group", openid, False)
+
+    # 群管在机器人管理页改设置 / 改 bot 的角色与管理权限 -> 同样免查询更新缓存
+
+    async def _on_group_proactive_change(self, data: dict) -> None:
+        openid = data.get("group_openid", "")
+        allowed = data.get("allow_proactive_msg")
+        if not openid or not isinstance(allowed, bool):
+            return
+        await self._set_proactive_flag("group", openid, allowed)
+        logger.info("[%s] 群 %s… 主动消息开关 -> %s", self.appid, openid[:12], allowed)
+
+    async def _on_group_recv_scope_change(self, data: dict) -> None:
+        openid = data.get("group_openid", "")
+        setting = data.get("recv_msg_setting")
+        if not openid or not isinstance(setting, str) or not setting:
+            return
+        async with self._state_lock(openid):
+            state = self._peer_states.setdefault(("group", openid), PeerState())
+            state.recv_msg_setting = setting
+            if setting != "all":
+                state.inferred_recv_all = False   # 之前靠非 @ 消息推断的不作数了
+            await self._persist_peer_state("group", openid, state)
+        logger.info("[%s] 群 %s… 接收消息范围 %s -> %s", self.appid, openid[:12],
+                    data.get("previous_recv_msg_setting"), setting)
+
+    async def _on_group_bot_permission_change(self, data: dict) -> None:
+        openid = data.get("group_openid", "")
+        changes = _perm_items(data.get("changes"), "enabled")
+        if not openid or not changes:
+            return
+        async with self._state_lock(openid):
+            state = self._peer_states.setdefault(("group", openid), PeerState())
+            state.admin_perms = {**state.admin_perms, **changes}
+            await self._persist_peer_state("group", openid, state)
+        logger.info("[%s] 群 %s… bot 管理权限变更: %s", self.appid, openid[:12], changes)
+
+    async def _on_group_member_role_change(self, data: dict) -> None:
+        """成员角色变更(文档只说 bot 自己被设为/取消管理员时推; member_openid 不是 bot 的也照样处理).
+        设为/取消管理员 -> OneBot notice.group_admin; 转让群主 OneBot 没有对应通知."""
+        ts = _parse_ts(data.get("timestamp"))
+        group_openid = data.get("group_openid", "")
+        member_openid = data.get("member_openid", "")
+        role = data.get("member_role")
+        previous = data.get("previous_member_role")
+        if not group_openid or not member_openid or role not in ("member", "admin", "owner"):
+            return
+        state = self._peer_states.get(("group", group_openid))
+        if state is None or not state.bot_openid:
+            # 不知道 bot 在这个群的 openid 就认不出变的是不是自己
+            state = await self.group_state(group_openid, refresh=True, reason="role-change")
+        is_self = bool(state.bot_openid) and member_openid == state.bot_openid
+        if is_self:
+            perms = _perm_items(data.get("admin_permissions"), "group_authorized")
+            async with self._state_lock(group_openid):
+                state = self._peer_states.setdefault(("group", group_openid), state)
+                state.bot_role = role
+                if perms:
+                    state.admin_perms = perms
+                await self._persist_peer_state("group", group_openid, state)
+        else:
+            await self.db.execute(
+                "UPDATE group_members SET role=? WHERE bot_appid=? AND group_openid=?"
+                " AND user_openid=?",
+                (role, self.appid, group_openid, member_openid),
+            )
+            self._member_written.pop((group_openid, member_openid), None)
+        logger.info("[%s] 群 %s… %s 角色 %s -> %s", self.appid, group_openid[:12],
+                    "bot" if is_self else f"成员 {member_openid[:8]}…", previous, role)
+        if role == "admin" and previous != "admin":
+            sub_type = "set"
+        elif role == "member" and previous == "admin":
+            sub_type = "unset"
+        else:
+            return
+        if not state.compliant or not self.peer_enabled("group", group_openid):
+            return
+        group_virtual = await self.idmap.to_virtual(self.appid, "group", group_openid)
+        user_virtual = (self.self_id if is_self else
+                        await self.idmap.to_virtual(self.appid, "user", member_openid))
+        await self.emit(ob_events.notice_event(
+            self.self_id, "group_admin", ts, sub_type=sub_type,
+            group_id=group_virtual, user_id=user_virtual,
+        ))
 
     async def _on_c2c_msg_receive(self, data: dict) -> None:
         openid = data.get("openid", "")

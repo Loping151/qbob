@@ -32,6 +32,7 @@ const chatState = {
   oldest: 0, newest: 0, hasMore: false, loading: false, quotes: {},
   forwards: {},          // 聊天记录卡片: id -> {count, lines, nodes?, gone?}(见 chatview.py)
   botRole: "",   // bot 在当前群的角色: admin/owner 才给撤回别人和禁言
+  closedPerms: [],   // bot 是群管时群主没开放的权限项(recall_others_message / remove_member / ...)
   mdEnabled: true,       // 当前 bot 是否开了 markdown(决定气泡渲不渲染)
   pending: [],           // 待发送的附件 {url, name, kind}
   replyTo: null,         // 正在引用的消息 {mid, nickname, summary}
@@ -261,6 +262,7 @@ async function loadMessages({ initial = false, before = 0 } = {}) {
     const items = res?.items || [];
     chatState.hasMore = !!res?.has_more;
     if (res?.bot_role !== undefined) chatState.botRole = res.bot_role || "";
+    if (res?.bot_closed_perms !== undefined) chatState.closedPerms = res.bot_closed_perms || [];
     // 群名可能是刚补拉到的(或群主改过): 顺手更新标题与左侧那一行
     if (res?.peer_name && res.peer_name !== chatState.peerName) {
       chatState.peerName = res.peer_name;
@@ -644,15 +646,17 @@ function bubbleHTML(m) {
 
 /** 气泡下的操作, 只显示做得到的. 撤回(实测, 与文档不符): bot 是群管则自己的不限时,
  *  别人的也能撤但群主/管理员的报 40062003; 普通成员只能撤自己 2 分钟内的.
- *  禁言、移出要 bot 是群管且对方不是管理层. */
+ *  禁言、移出要 bot 是群管且对方不是管理层; 撤别人的、移出还要群主没关掉对应权限项. */
 function bubbleActionsHTML(m, mine) {
   if (m.recalled) return "";
   const admin = chatState.botRole === "admin" || chatState.botRole === "owner";
+  const closed = chatState.closedPerms || [];
   const fresh = Date.now() / 1000 - (m.ts || 0) < RECALL_WINDOW_SEC;
   const targetIsStaff = m.role === "owner" || m.role === "admin";
   const canRecall = m.recallable !== false
     && (mine ? admin || fresh
-             : admin && !targetIsStaff && chatState.chatType === "group");
+             : admin && !targetIsStaff && chatState.chatType === "group"
+               && !closed.includes("recall_others_message"));
   const acts = [`<button type="button" class="bub-act" data-reply-to="${m.mid}">引用</button>`];
   if (canRecall) {
     acts.push(`<button type="button" class="bub-act" data-recall="${m.mid}">撤回</button>`);
@@ -660,8 +664,10 @@ function bubbleActionsHTML(m, mine) {
   if (!mine && admin && !targetIsStaff && chatState.chatType === "group" && m.user_id) {
     acts.push(`<button type="button" class="bub-act" data-mute="${m.user_id}"
                  data-name="${esc(m.nickname || "")}">禁言</button>`);
-    acts.push(`<button type="button" class="bub-act" data-kick="${m.user_id}"
-                 data-name="${esc(m.nickname || "")}">移出</button>`);
+    if (!closed.includes("remove_member")) {
+      acts.push(`<button type="button" class="bub-act" data-kick="${m.user_id}"
+                   data-name="${esc(m.nickname || "")}">移出</button>`);
+    }
   }
   return acts.length ? `<div class="bub-acts">${acts.join("")}</div>` : "";
 }

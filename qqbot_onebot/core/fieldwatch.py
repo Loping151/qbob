@@ -56,6 +56,7 @@ _MESSAGE = {
 }
 _GROUP_OP = _leaf("timestamp", "group_openid", "op_member_openid")
 _ROBOT_OP = {**_GROUP_OP, **_leaf("union_group_openid")}
+_BOT_OP = {**_GROUP_OP, **_leaf("bot_openid")}
 _MEMBER_OP = _leaf("timestamp", "group_openid", "member_openid", "union_openid",
                    "union_group_openid")
 _C2C_OP = _leaf("timestamp", "openid")
@@ -68,6 +69,15 @@ SCHEMAS: dict[str, dict] = {
     "GROUP_DEL_ROBOT": _ROBOT_OP,
     "GROUP_MSG_RECEIVE": _GROUP_OP,
     "GROUP_MSG_REJECT": _GROUP_OP,
+    "GROUP_BOT_PROACTIVE_MSG_CHANGE": {
+        **_BOT_OP, **_leaf("allow_proactive_msg", "previous_allow_proactive_msg")},
+    "GROUP_BOT_RECV_SCOPE_CHANGE": {
+        **_BOT_OP, **_leaf("recv_msg_setting", "previous_recv_msg_setting")},
+    "GROUP_BOT_PERMISSION_CHANGE": {
+        **_BOT_OP, "changes": _leaf("permission", "enabled")},
+    "GROUP_MEMBER_ROLE_CHANGE": {
+        **_GROUP_OP, **_leaf("member_openid", "member_role", "previous_member_role"),
+        "admin_permissions": _leaf("permission", "group_authorized")},
     "C2C_MSG_RECEIVE": _C2C_OP,
     "C2C_MSG_REJECT": _C2C_OP,
     "FRIEND_ADD": {**_leaf("timestamp", "openid", "scene", "scene_param", "short_code"),

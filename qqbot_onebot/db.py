@@ -167,7 +167,8 @@ CREATE TABLE IF NOT EXISTS bots (
 
 -- 每 (bot, 群/私聊对端) 的平台侧状态缓存.
 -- 群: GET /v2/groups/{group_openid}/bot_state (allow_proactive_msg /
---     recv_msg_setting: all|only_mention|mention_and_context / bot 的 member_role).
+--     recv_msg_setting: all|only_mention|mention_and_context / bot 的 member_role /
+--     admin_permissions).
 -- 私聊: 无查询接口, 仅由 C2C_MSG_RECEIVE / C2C_MSG_REJECT 事件更新 allow_proactive.
 CREATE TABLE IF NOT EXISTS peer_states (
     bot_appid        TEXT NOT NULL,
@@ -183,6 +184,7 @@ CREATE TABLE IF NOT EXISTS peer_states (
     proactive_known  INTEGER NOT NULL DEFAULT 0,  -- allow_proactive 是否有可信来源
     inferred_recv_all INTEGER NOT NULL DEFAULT 0, -- 收到过非@群消息 => recv=all
     member_count     INTEGER NOT NULL DEFAULT 0,  -- group_info 查到的人数缓存
+    admin_perms      TEXT NOT NULL DEFAULT '',    -- 群主给 bot 的管理权限项, JSON {权限项: 是否授权}
     PRIMARY KEY (bot_appid, chat_type, peer_openid)
 );
 
@@ -228,6 +230,7 @@ MIGRATIONS = [
     ("messages", "batch_mid", "batch_mid INTEGER NOT NULL DEFAULT 0"),
     # 群人数缓存, 供 get_group_list 回填
     ("peer_states", "member_count", "member_count INTEGER NOT NULL DEFAULT 0"),
+    ("peer_states", "admin_perms", "admin_perms TEXT NOT NULL DEFAULT ''"),
     # 撤回标记, 免得刷新后又完整显示
     ("messages", "recalled_at", "recalled_at INTEGER NOT NULL DEFAULT 0"),
     # 自身消息上报(同 NapCat report-self-message): 平台不回显, 由框架合成事件

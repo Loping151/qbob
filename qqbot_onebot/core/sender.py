@@ -754,13 +754,13 @@ class Sender:
             logger.info("drop unsupported outbound segment type=%s", seg_type)
 
     async def at_all_remain(self, group_openid: str) -> int:
-        """今天还能真 @全体 几次: markdown 开着、bot 是群管且今天没用过才是 1."""
+        """今天还能真 @全体 几次: markdown 开着、bot 是群管、群主没关「@全体成员」
+        且今天没用过才是 1."""
         if not group_openid or not self.bot.markdown_enabled:
             return 0
         if self._at_all_day.get(group_openid) == _beijing_day():
             return 0
-        role = await self.bot.group_role(group_openid)
-        return 1 if role in ("admin", "owner") else 0
+        return 1 if await self.bot.group_can(group_openid, "at_all_members") else 0
 
     def _linkify(self, label: str, url: str) -> str:
         """markdown 链接; bot 关闭 md 时退回 '文本 url'."""
