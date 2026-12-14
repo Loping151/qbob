@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -735,9 +736,22 @@ async def set_group_portrait(bot: "BotInstance", params: dict) -> dict:
     return todo("set_group_portrait: 官方接口不支持设置群头像")
 
 
+_NOTICE_IMAGE_RE = re.compile(r"^https?://gdynamic\.qpic\.cn/gdynamic/([^/?#]+)/\d+$")
+
+
+def _notice_image(url: str) -> dict:
+    """公告图片: go-cqhttp 的 id 是图片 ID, 后端自己拼 gdynamic.qpic.cn/gdynamic/{id}/628;
+    平台给的是拼好的直链, 拆出 ID 填回去(拆不出就放直链), 直链另放 url."""
+    match = _NOTICE_IMAGE_RE.match(url)
+    return {"id": match.group(1) if match else url, "height": "0", "width": "0",
+            "url": url}
+
+
 @action("_get_group_notice", "get_group_notice")
 async def get_group_notice(bot: "BotInstance", params: dict) -> dict:
-    """群公告与入群须知(type=instruction, 排最前), 新的在前; 最多取 NOTICE_PAGES_MAX 页."""
+    """群公告与入群须知(type=instruction, 排最前), 新的在前; 最多取 NOTICE_PAGES_MAX 页.
+    格式按 go-cqhttp 文档(sender_id / publish_time / message{text, images[{id, height, width}]}),
+    其余键是平台多给的."""
     group_openid = _resolve_group(bot, params)
     if group_openid is None:
         return failed(1404, f"unknown group_id {params.get('group_id')}")
@@ -761,16 +775,12 @@ async def get_group_notice(bot: "BotInstance", params: dict) -> dict:
                     str(item.get("publish_time") or "")).timestamp())
             except ValueError:
                 publish_time = 0
-            images = [{"id": str(url), "height": "0", "width": "0"}
-                      for url in item.get("images") or []]
+            images = [_notice_image(str(url)) for url in item.get("images") or []]
             notices.append({
-                "notice_id": "",
                 "sender_id": (await bot.idmap.to_virtual(bot.appid, "user", publisher)
                               if publisher else 0),
                 "publish_time": publish_time,
-                # images 是 go-cqhttp 的键, image 是 NapCat 的; id 放图片直链
-                "message": {"text": str(item.get("content") or ""),
-                            "image": images, "images": images},
+                "message": {"text": str(item.get("content") or ""), "images": images},
                 "sender_name": str(item.get("publisher_name") or ""),
                 "pinned": bool(item.get("pinned")),
                 "read_count": _int_of(item.get("read_count")),

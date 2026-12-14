@@ -174,17 +174,17 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 |---|---|---|
 | `send_msg` / `send_group_msg` / `send_private_msg` | ✅ | 见下方消息段; 被动回复/主动消息自动选择: 群里 60 分钟内的消息都能当被动回复的凭据(每条 5 次), 私聊 60 分钟(每条 4 次), 私聊没有自己的凭据时借对方 60 分钟内在群里发的消息(次数与群内回复共用), 都没有才发主动消息。私聊可加 `is_wakeup: true` 按官方的互动召回消息发: 用户主动找过 bot 之后的 30 天内, 当天 / 1-3 天 / 3-7 天 / 7-30 天四个周期各能发一条; 不用被动回复名额, 发不发得出由平台判。群聊带它、或消息要拆成多条时回 1400(一个周期只收一条), 不发 |
 | `send_group_forward_msg` / `send_private_forward_msg` / `send_forward_msg` | 降级 | 群聊转为一页网页, 群里发一张「聊天记录」卡片, 经腾讯文档跳转打开(插件「合并转发转网页」; 关掉跳转则默认发链接)。私聊、插件关闭、没有可用网页地址、或不含媒体的兑换码类内容时逐条发送 |
-| `delete_msg` | ✅ | 撤回; 一条消息被拆成多条时整批撤。bot 非群管时仅 2 分钟内。消息已被群里别人撤回、或之前撤过, 也按成功算 |
+| `delete_msg` | ✅ | 撤回; 一条消息被拆成多条时整批撤。bot 非群管时仅 2 分钟内; 撤别人的消息要 bot 是群管、群主给机器人开着「撤回他人消息」, 且对方不是群主/管理员。消息已被群里别人撤回、或之前撤过, 也按成功算 |
 | `get_msg` / `get_forward_msg` | ✅ | 读本地记录(默认保留 7 天) |
 | `get_group_msg_history` / `get_friend_msg_history` | ✅ | 同上 |
 | `get_login_info` / `get_status` / `get_version_info` | ✅ | |
 | `get_stranger_info` | ✅ | 只有昵称, 其余字段为空。私聊过的用户按官方用户资料接口取最新昵称(缓存 10 分钟, `no_cache` 强制刷新) |
 | `get_friend_list` | 降级 | 消息保留期内私聊过的用户 |
 | `get_group_info` | ✅ | 官方接口: 群名、人数, 另带 `owner_id`(群主, 查不到为 0) |
-| `_get_group_notice` / `get_group_notice` | ✅ | 群公告与入群须知(新的在前, 入群须知排最前), 最多 200 条。每条 `sender_id` / `publish_time` / `message.text` / `message.images[].id`(图片直链, `message.image` 同内容), 另带 `sender_name` / `pinned` / `read_count` / `type`(`announcement` 公告, `instruction` 入群须知); `notice_id` 为空。bot 没有该接口权限时返回空列表 |
+| `_get_group_notice` / `get_group_notice` | ✅ | 群公告与入群须知(新的在前, 入群须知排最前), 最多 200 条。格式同 go-cqhttp: `sender_id` / `publish_time` / `message.text` / `message.images[]`(`id` 图片 ID, 可拼 `https://gdynamic.qpic.cn/gdynamic/{id}/628`; `height` / `width` 平台不给, 填 `"0"`); 另带 `message.images[].url`(直链) / `sender_name` / `pinned` / `read_count` / `type`(`announcement` 公告, `instruction` 入群须知)。bot 没有该接口权限时返回空列表 |
 | `get_group_at_all_remain` | ✅ | 今天还能否 @全体: bot 是群管、群主没关掉机器人的「@全体成员」权限且当天没用过为 1, 否则 0 |
 | `get_group_list` | 降级 | 见过且已启用的群 |
-| `get_group_member_info` | 降级 | bot 自己的角色走官方接口(缓存 5 分钟, `no_cache` 强制刷新, 同群 30 秒内只查一次); 其他成员来自发言缓存 |
+| `get_group_member_info` | 降级 | bot 自己的角色走官方接口(缓存 5 分钟, `no_cache` 强制刷新, 同群 30 秒内只查一次); 其他成员来自发言缓存, 群主在查过 `get_group_info` 后没发过言也标得出 |
 | `get_group_member_list` | 降级 | 近 90 天发言过的成员, 最近发言的在前 |
 | `set_group_ban` | ✅ | 禁言单个成员(bot 须为群管) |
 | `set_group_kick` / `set_group_kick_members` | ✅ | 移出群成员, `user_id` 可传数组, 每批 20 人。需机器人管理端开「移除群成员」且群主给机器人开这个权限, 没开回 1403。`reject_add_request` 不生效(群黑名单接口只对白名单 bot 开放) |
@@ -214,7 +214,7 @@ QQ 的图文卡片: 标题 + 简介 + 一张封面, 点卡片打开链接。用�
 | `video` / `file` | ✅ | |
 | `reply` | ✅ | 真引用 |
 | `at` | 降级 | 群聊用 markdown 真 @(需开 Markdown); 私聊或关闭时为「@昵称」文本。@ 与图片必然拆成两条 |
-| `at`(全体) | 降级 | bot 是群管且开 Markdown 时真 @全体, 平台限每群每天 1 次(北京时间); 用过、非群管或被拒时为「@全体成员」文本 |
+| `at`(全体) | 降级 | bot 是群管、群主没关掉机器人的「@全体成员」权限且开 Markdown 时真 @全体, 平台限每群每天 1 次(北京时间); 用过、非群管、权限没开或被拒时为「@全体成员」文本 |
 | `face` | 降级 | 对应 emoji, 没有则 `[表情名]` |
 | `poke` | 降级 | 「@对方 戳了戳你」 |
 | `share` / `music`(自定义) / `json`(小程序、新闻、音乐卡片) | 降级 | 有 https 跳转和封面时发[图文卡片](#图文卡片), 否则标题 + 链接 |
@@ -291,7 +291,7 @@ bot 编辑里填「透传回调地址」后, 每个事件以平台 webhook 同�
 
 - 消息: 只在它会下发给 OneBot 后端时透传(群已开主动消息/全量消息、已启用、未被内置指令消费);
 - bot 入/退群、成员变动、入群申请、好友添加、按钮点击: 同上;
-- 其它事件(开关通知、订阅状态、平台新增的未知事件): 该群/用户过名单(需要启用的群已启用、没被禁用)即透传。
+- 其它事件(开关通知、群设置/权限/角色变更、订阅状态、平台新增的未知事件): 该群/用户过名单(需要启用的群已启用、没被禁用)即透传。
 
 ## 管理 REST API
 
