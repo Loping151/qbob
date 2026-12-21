@@ -432,7 +432,7 @@ class QQApiClient:
         return await self.request("GET", "/users/@me")
 
     async def group_bot_state(self, group_openid: str) -> dict:
-        """机器人群内状态 GET /v2/groups/{group_openid}/bot_state (30 QPM).
+        """机器人群内状态 GET /v2/groups/{group_openid}/bot_state (30 QPS).
 
         响应: member_openid, joined_at(RFC3339), allow_proactive_msg(bool),
         recv_msg_setting('all'|'only_mention'|'mention_and_context'),

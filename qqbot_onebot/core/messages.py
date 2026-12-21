@@ -30,7 +30,8 @@ SEEN_TS_SLACK = 120
 # 发送接口文档写明 event_id 能回复的事件. 别的事件(入群欢迎用的 GROUP_MEMBER_ADD 等)也记作凭据,
 # 平台回 40034027「该事件不支持回复」且这类事件从没回成过, 就认定整类不行: 同类凭据作废, 以后不记
 EVENT_REPLY_DOCUMENTED = {
-    "group": frozenset({"INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE"}),
+    # GROUP_MSG_RECEIVE 2026-12-18 下线, 文档改为 GROUP_BOT_RECV_SCOPE_CHANGE
+    "group": frozenset({"INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_BOT_RECV_SCOPE_CHANGE"}),
     "private": frozenset({"INTERACTION_CREATE", "C2C_MSG_RECEIVE", "FRIEND_ADD"}),
 }
 EVENT_TYPES_KV = "passive_event_types"   # {"ok": [...], "no_reply": [...]}, 元素 "群/私聊:事件名"

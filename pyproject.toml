@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qqbot-onebot"
-version = "0.2.9"
+version = "0.2.10"
 description = "QQ official bot (api-v2) -> OneBot v11 adapter with multi-bot management"
 requires-python = ">=3.12"
 license = "AGPL-3.0-only"
@@ -30,7 +30,7 @@ include = ["qqbot_onebot*"]
 
 # 非 .py 包的资源: 内置插件目录名带连字符(不是 python 包), 前端
 [tool.setuptools.package-data]
-qqbot_onebot = ["plugin/built-in/*.py", "web/static/*"]
+qqbot_onebot = ["plugin/built-in/*.py", "web/static/*", "web/static/vendor/temml/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

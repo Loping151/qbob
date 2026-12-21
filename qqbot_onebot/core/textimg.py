@@ -103,6 +103,27 @@ def looks_like_markdown(text: str) -> bool:
     return bool(_MD_RE.search(text))
 
 
+# ---- LaTeX 公式: QQ 的 markdown 消息会排版(文档没写, 2026-12-21 实测私聊、群聊都行;
+# $..$ / $$..$$ / \(..\) / \[..\]), 纯文本消息与本模块画的图都不会 ----
+_MATH_CODE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]+`", re.S)
+_MATH_DELIMITED = re.compile(r"\$\$.+?\$\$|\\\[.+?\\\]|\\\(.+?\\\)", re.S)
+# 单个 $ 按 pandoc 的口径: 开头 $ 后不是空白, 结尾 $ 前不是空白、后面不是数字(「$5 到 $10」不算)
+_MATH_INLINE = re.compile(r"(?<![\\$])\$(?=[^\s$])([^$\n]+?)(?<=[^\s\\])\$(?![\d$])")
+# 还得看着像公式: 有命令、上下标、花括号或运算符, 或者就一个字母($3.5$、${var}、$HOME/$PATH 不算)
+_MATHY = re.compile(r"[\\^_{}=<>+]|^[A-Za-z]$")
+
+
+def has_math(text: str) -> bool:
+    """正文(代码块与行内代码之外)有没有 LaTeX 公式."""
+    if "$" not in text and "\\(" not in text and "\\[" not in text:
+        return False
+    text = _MATH_CODE.sub("", text)
+    if _MATH_DELIMITED.search(text):
+        return True
+    return any(_MATHY.search(m.group(1)) and not m.group(1).startswith("{")
+               for m in _MATH_INLINE.finditer(text))
+
+
 # ---------------- markdown -> HTML(chat.js renderMarkdown 的移植, 转发网页用) ----------------
 
 _ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}

@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import itertools
+import random
 import json
 import logging
 import re
@@ -53,7 +54,7 @@ from . import avatars, cards, cdnkeys, forwardpage, textimg
 from .repeat import RepeatGuard, fingerprint
 from .quota import BEIJING
 from .textimg import (TEXT_IMAGE_MAX_SOURCE, TEXT_IMAGE_MIN_CHARS, extract_links,
-                      looks_like_markdown)
+                      has_math, looks_like_markdown)
 from .uploader import MediaTooLarge
 
 if TYPE_CHECKING:
@@ -89,13 +90,17 @@ NOT_IN_GROUP_CODES = {40054003, 40034101, 11293, 11255}
 MUTED_CODES = {40054002}
 # 私聊: 不是好友 / 用户拒收. 私聊没有状态接口可复查, 不重试
 PEER_REFUSED_CODES = {40054004, 40054013}
+USER_REJECT_CODE = 40054013     # 用户拒收(关了主动消息推送)
 # 瞬时故障 / bot 短暂离线. 50055002/40054006/340067 是单聊表的; 50035006 表外(HTTP 500
 # 「消息发送异常，请稍后重试」)
 TRANSIENT_CODES = {50055001, 50055006, 40034004, 40054016,
                    50055002, 40054006, 340067, 50035006}
-# 瞬时故障框架内重试(全局选项 retry_transient): 各次重试前的等待秒数.
+# 瞬时故障框架内重试(全局选项 retry_transient): 各次重试前的等待秒数, 另加随机抖动.
+# 平台文档(错误处理与重试策略)只让重试 5xxxxxxx, 无限重试会被暂停接口; 这里最多 2 次,
+# 40034004(富媒体转存失败「请重试」)实测重试一次就过.
 # 被动回复沿用同一 msg_id/msg_seq, 前一次其实已送达时平台按 msg_seq 去重, 不会发两条
 TRANSIENT_RETRY_DELAYS = (1.0, 3.0)
+RETRY_JITTER = 0.5     # 抖动上限: 等待时间的这么多倍
 DEDUP_CODE = 40054005           # 消息被去重, 请检查请求 msgseq
 # 消息本身有问题: 不复查也不重试. 后一行是单聊表的(互动召回的周期名额用完 / 订阅按钮 / 输入中状态)
 BAD_MESSAGE_CODES = {304061, 340069, 305007, 304064, 304080,
@@ -131,17 +136,24 @@ def extract_md_images(text: str) -> tuple[str, list[str]]:
 
 
 def to_markdown_content(text: str) -> str:
-    """给非块级行补两个尾空格(硬换行), 让插件的单换行在 markdown 里生效; 代码块不动."""
+    """给非块级行补两个尾空格(硬换行), 让插件的单换行在 markdown 里生效;
+    代码块与跨行的公式块($$..$$ / \\[..\\], 里面的换行交给公式排版)不动."""
     lines = text.split("\n")
     out: list[str] = []
     in_fence = False
+    in_math = ""          # 跨行公式块的结束记号
     for index, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("```"):
+        if stripped.startswith("```") and not in_math:
             in_fence = not in_fence
             out.append(line)
             continue
         if in_fence or not stripped:
+            out.append(line)
+            continue
+        in_math = _math_block_state(line, in_math)
+        if in_math:
+            # 开块与块内的行不补; 收块的行照常(块后面跟正文时要换行)
             out.append(line)
             continue
         next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
@@ -153,6 +165,47 @@ def to_markdown_content(text: str) -> str:
         )
         out.append(line + "  " if needs_break else line)
     return "\n".join(out)
+
+
+def _math_block_state(line: str, closing: str) -> str:
+    """扫过这一行后是否还在跨行公式块里: 返回要等的结束记号, 空串 = 不在块里."""
+    i = 0
+    while i < len(line):
+        if closing:
+            j = line.find(closing, i)
+            if j < 0:
+                return closing
+            i, closing = j + len(closing), ""
+            continue
+        dollar, bracket = line.find("$$", i), line.find("\\[", i)
+        hits = [(pos, mark) for pos, mark in ((dollar, "$$"), (bracket, "\\]")) if pos >= 0]
+        if not hits:
+            return ""
+        pos, closing = min(hits)
+        i = pos + 2
+    return closing
+
+
+# 自动建议: 平台限每条消息 3 条、每条 20 字, 只认文本与 markdown 消息
+SUGGEST_MAX = 3
+SUGGEST_MAX_CHARS = 20
+
+
+def _attach_suggestions(payloads: list[dict], plan: "MessagePlan") -> None:
+    """自动建议挂到最后一条文本/markdown 消息上. 文字并进了图片消息(图文同一气泡)就拆出来
+    单发一条接在图后面; 一个字都没有的消息挂不上, 记为降级."""
+    for index in range(len(payloads) - 1, -1, -1):
+        payload = payloads[index]
+        if payload.get("msg_type") in (0, 2):
+            payload["suggest_prompt"] = [{"text": t} for t in plan.suggestions]
+            return
+        if payload.get("msg_type") == 7 and str(payload.get("content") or "").strip():
+            text = {"msg_type": 0, "content": payload.pop("content"),
+                    "suggest_prompt": [{"text": t} for t in plan.suggestions]}
+            payloads.insert(index + 1, text)
+            return
+    plan.degraded.append("suggest")
+    logger.info("自动建议没有可挂的文字消息, 丢弃")
 
 
 def strip_markdown(text: str) -> str:
@@ -382,6 +435,8 @@ class MessagePlan:
         self.peer_openid = ""
         # 摊平的转发节点里卡片不会单独成条, 不必做封面
         self.allow_cards = True
+        # 扩展段 suggest: 私聊消息下方的自动建议(平台 suggest_prompt)
+        self.suggestions: list[str] = []
 
     def add_text(self, plain: str, md: str | None = None) -> None:
         if not plain and not md:
@@ -628,6 +683,9 @@ class Sender:
             plan.at_all_ok = await self.at_all_remain(peer_openid) > 0
         for seg in segments:
             await self._plan_segment(plan, seg, chat_type)
+        if len(plan.suggestions) > SUGGEST_MAX:
+            plan.suggestions = plan.suggestions[:SUGGEST_MAX]
+            plan.degraded.append("suggest")
         if plan.forward_nodes:
             await self._plan_forward(plan, chat_type, peer_openid)
         return plan
@@ -748,6 +806,14 @@ class Sender:
                 plan.add_text(POKE_TEXT)
             else:
                 plan.add_text("[戳一戳]")
+        elif seg_type == "suggest":
+            # 扩展段: 自动建议. 平台文档只在私聊与流式消息里列了 suggest_prompt;
+            # 群里实测接口收但不显示, 丢掉
+            text = str(data.get("text") or "").strip()
+            if chat_type != "private" or not text:
+                plan.degraded.append("suggest")
+            else:
+                plan.suggestions.append(text[:SUGGEST_MAX_CHARS])
         else:
             # 未知段: 丢弃并记录, 保持消息可发
             plan.degraded.append(seg_type)
@@ -1305,9 +1371,15 @@ class Sender:
                     payloads.extend(self._group_to_payloads(group, chat_type))
             if reference and payloads:
                 payloads[0]["message_reference"] = reference
+            if plan.suggestions:
+                _attach_suggestions(payloads, plan)
 
             first_mid: int | None = None
             recorded = _swap_media_urls(normalize_message(message), plan.file_urls)
+            if chat_type != "private":
+                # 群里自动建议不显示(也没发), 记录里不留, 管理台与 QQ 里看到的一致
+                recorded = [seg for seg in recorded
+                            if not (isinstance(seg, dict) and seg.get("type") == "suggest")]
             # 媒体上传后拿到的 QQ CDN 地址: 托管 URL -> 带新鲜 rkey 的直链
             cdn_urls: dict[str, str] = {}
             if text_image:
@@ -1430,9 +1502,11 @@ class Sender:
                              min_chars: int = TEXT_IMAGE_MIN_CHARS) -> list[dict]:
         """单条文本超过阈值 -> 渲染成图片, 链接另发一条(图里点不了).
 
-        @ 标签摘出来单发; 含兑换码或指令标签的不转图; 渲染失败原样发文本.
+        @ 标签摘出来单发; 含兑换码、指令标签或公式的不转图; 渲染失败原样发文本.
         """
-        if payload.get("_media") or payload.get("msg_type") not in (0, 2):
+        # 带自动建议的不转: 建议只能挂在文字消息上
+        if (payload.get("_media") or payload.get("msg_type") not in (0, 2)
+                or payload.get("suggest_prompt")):
             return [payload]
         if payload.get("msg_type") == 2:
             source = str((payload.get("markdown") or {}).get("content", ""))
@@ -1447,6 +1521,9 @@ class Sender:
             return [payload]
         # 指令标签进了图就点不动
         if _CMD_TAG_RE.search(body):
+            return [payload]
+        # 公式: 图里画不出来, markdown 发出去 QQ 会排版
+        if self.bot.markdown_enabled and has_math(body):
             return [payload]
         source, links = prepare_image_text(body)
         png = await textimg.render_text_image(source)
@@ -1557,8 +1634,9 @@ class Sender:
         has_cmd = bool(_CMD_TAG_RE.search(plain))
         # 收短过链接(md != plain)也要走 markdown, 但同组有图时不值得为此拆气泡
         shortened = md != plain
+        # markdown 消息里的 LaTeX 公式 QQ 会排版, 纯文本里不会: 带公式的也走 markdown
         use_md = self.bot.markdown_enabled and (
-            use_at or has_cmd or looks_like_markdown(plain)
+            use_at or has_cmd or looks_like_markdown(plain) or has_math(plain)
             or (shortened and media_payload is None))
 
         if use_md:
@@ -1758,8 +1836,8 @@ class Sender:
                 if (retry < len(TRANSIENT_RETRY_DELAYS)
                         and self._option("retry_transient", True)):
                     # 框架内重试: 同一名额(同 msg_id/msg_seq)再发
-                    delay = TRANSIENT_RETRY_DELAYS[retry]
-                    logger.warning("[%s] 平台暂时性故障 %s %s, %.0fs 后重试 %d/%d",
+                    delay = TRANSIENT_RETRY_DELAYS[retry] * (1 + random.random() * RETRY_JITTER)
+                    logger.warning("[%s] 平台暂时性故障 %s %s, %.1fs 后重试 %d/%d",
                                    self.bot.appid, exc.code, exc.message, delay,
                                    retry + 1, len(TRANSIENT_RETRY_DELAYS))
                     await asyncio.sleep(delay)
@@ -1780,6 +1858,9 @@ class Sender:
                 raise SendError(1503, f"bot 已被禁言: {exc.message}") from exc
             elif exc.code in PEER_REFUSED_CODES:
                 self.bot.note_send_error("peer_refused", exc.code, peer_openid)
+                if exc.code == USER_REJECT_CODE and chat_type == "private" and proactive:
+                    # 用户关了主动消息: 记下, 以后不再主动发(资料页重新打开会推 type=18 事件)
+                    await self.bot.set_private_proactive(peer_openid, False)
                 raise SendError(1503, f"对方不收消息: {exc.code} {exc.message}") from exc
             elif exc.code in PASSIVE_EXPIRED_CODES:
                 self.bot.note_send_error("passive_expired", exc.code, peer_openid)

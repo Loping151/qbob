@@ -687,13 +687,14 @@ function fmtTime(ts) {
 function segmentsHTML(segments, md = false) {
   const parts = [];
   const segs = (segments || []).filter((seg) => seg && typeof seg === "object");
+  const suggests = [];
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     const d = seg.data || {};
     switch (seg.type) {
       case "text": {
         const text = String(d.text || "");
-        parts.push(md && looksLikeMarkdown(text)
+        parts.push(md && (looksLikeMarkdown(text) || hasMath(text))
           ? `<div class="seg-md">${renderMarkdown(text)}</div>`
           : `<span class="seg-text">${linkify(text)}</span>`);
         if (d.cut) parts.push(`<span class="seg-gone">…（原文 ${Number(d.cut)} 字，入库时截断）</span>`);
@@ -774,9 +775,17 @@ function segmentsHTML(segments, md = false) {
       case "keyboard":
         parts.push('<span class="seg-gone">[按钮]</span>');
         break;
+      case "suggest":
+        // 扩展段: 私聊消息下方的自动建议, 攒到最后一起画
+        if (d.text) suggests.push(String(d.text));
+        break;
       default:
         parts.push(`<span class="seg-gone">[${esc(seg.type)}]</span>`);
     }
+  }
+  if (suggests.length) {
+    parts.push(`<div class="seg-suggests">${
+      suggests.map((t) => `<span class="seg-suggest">${esc(t)}</span>`).join("")}</div>`);
   }
   return parts.join("") || '<span class="seg-gone">(空消息)</span>';
 }
@@ -904,6 +913,73 @@ function looksLikeMarkdown(text) {
   return MD_PATTERNS.some((re) => re.test(text));
 }
 
+// ---------- LaTeX 公式 ----------
+// QQ 的 markdown 消息会排版公式, 带公式的出站文字一律走 markdown. 探测口径与
+// textimg.py 的 has_math 同一套, 改一处两边都要改. 排版用 vendor/temml(LaTeX -> 浏览器
+// 原生 MathML), 页面里出现公式才加载.
+const MATH_CODE = /```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`/g;
+const MATH_BLOCK = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g;
+const MATH_INLINE = /\\\(([\s\S]+?)\\\)|(?<![\\$])\$(?=[^\s$])([^$\n]+?)(?<=[^\s\\])\$(?![\d$])/g;
+const MATHY = /[\\^_{}=<>+]|^[A-Za-z]$/;
+// 行首开独立公式: 段落在这里断开, 跨行的整块收进一个占位
+const MATH_OPEN = /^\s*(\$\$|\\\[)/;
+
+function inlineIsMath(body) {
+  return MATHY.test(body) && !body.startsWith("{");
+}
+
+function hasMath(text) {
+  const s = String(text);
+  if (!s.includes("$") && !s.includes("\\(") && !s.includes("\\[")) return false;
+  const bare = s.replace(MATH_CODE, "");
+  if (new RegExp(MATH_BLOCK.source).test(bare)) return true;
+  for (const m of bare.matchAll(MATH_INLINE)) {
+    if (m[1] !== undefined || inlineIsMath(m[2])) return true;
+  }
+  return false;
+}
+
+/** 公式占位: 原文先照常转义显示, 引擎到了再换成 MathML */
+function mathHTML(tex, display) {
+  ensureMathEngine();
+  return `<span class="md-math${display ? " md-math-block" : ""}" data-tex="${esc(tex)}"`
+    + `${display ? ' data-display="1"' : ""}>${esc(display ? `$$${tex}$$` : `$${tex}$`)}</span>`;
+}
+
+let mathEngine = null;     // 加载中/已加载的 Promise
+
+function ensureMathEngine() {
+  if (mathEngine || typeof document === "undefined" || !document.head) return;
+  const base = `${BASE}/vendor/temml/`;
+  const css = document.createElement("link");
+  css.rel = "stylesheet";
+  css.href = base + "Temml-Local.css";
+  document.head.appendChild(css);
+  mathEngine = new Promise((resolve) => {
+    const js = document.createElement("script");
+    js.src = base + "temml.min.js";
+    js.onload = () => resolve(true);
+    js.onerror = () => resolve(false);
+    document.head.appendChild(js);
+  }).then((ok) => {
+    if (!ok || !window.temml) return;
+    typesetMath(document);
+    // 之后渲染进来的气泡(翻页、轮询、切会话)
+    new MutationObserver(() => typesetMath(document))
+      .observe(document.body, { childList: true, subtree: true });
+  });
+}
+
+function typesetMath(root) {
+  for (const el of root.querySelectorAll(".md-math:not([data-done])")) {
+    el.dataset.done = "1";
+    try {
+      window.temml.render(el.dataset.tex, el, {
+        displayMode: el.dataset.display === "1", throwOnError: false });
+    } catch { /* 排不出来就留原文 */ }
+  }
+}
+
 // 块级起始: 段落遇到它就断开
 const MD_BLOCK_START = /^\s{0,3}(?:```|#{1,6}\s|[-*+]\s|\d+\.\s|>|\|)/;
 const MD_HR = /^\s{0,3}([-*_])\s*(?:\1\s*){2,}$/;
@@ -942,6 +1018,10 @@ function mdInline(raw) {
   let s = String(raw).replace(/\u0000/g, "");
   s = s.replace(/`([^`\n]+)`/g,
     (_, code) => hold(`<code class="md-code">${esc(code)}</code>`));
+  s = s.replace(MATH_BLOCK, (_, a, b) => hold(mathHTML(a ?? b, true)));
+  s = s.replace(MATH_INLINE, (whole, paren, dollar) => (
+    paren !== undefined ? hold(mathHTML(paren, false))
+      : inlineIsMath(dollar) ? hold(mathHTML(dollar, false)) : whole));
   s = s.replace(/!\[([^\]]*)\]\(\s*([^\s)]+)[^)]*\)/g,
     (whole, alt, url) => (mdUrlOk(url) ? hold(mdImage(url, alt)) : whole));
   s = s.replace(/\[([^\]]+)\]\(\s*([^\s)]+)[^)]*\)/g,
@@ -968,6 +1048,26 @@ function renderMarkdown(src) {
       continue;
     }
     if (!line.trim()) { i++; continue; }
+    // 跨行的独立公式($$ 或 \[ 开头, 收尾在后面的行): 整块收进来
+    const opener = MATH_OPEN.exec(line);
+    if (opener) {
+      const close = opener[1] === "$$" ? "$$" : "\\]";
+      const rest = line.slice(line.indexOf(opener[1]) + 2);
+      if (!rest.includes(close)) {
+        const body = [rest];
+        let j = i + 1;
+        while (j < lines.length && !lines[j].includes(close)) body.push(lines[j++]);
+        if (j < lines.length) {
+          const end = lines[j].indexOf(close);
+          body.push(lines[j].slice(0, end));
+          out.push(`<p class="md-p">${mathHTML(body.join("\n"), true)}</p>`);
+          const tail = lines[j].slice(end + 2);
+          if (tail.trim()) out.push(`<p class="md-p">${mdInline(tail)}</p>`);
+          i = j + 1;
+          continue;
+        }
+      }
+    }
     const heading = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       // 气泡里 h1 大得离谱, 整体降两级(h3 起), 只当"这行是标题"用
@@ -1017,7 +1117,8 @@ function renderMarkdown(src) {
     }
     // 段落: 到空行或下一个块级为止; 单换行即断行(sender 会补 markdown 硬换行)
     const para = [];
-    while (i < lines.length && lines[i].trim() && !MD_BLOCK_START.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !MD_BLOCK_START.test(lines[i])
+           && !(para.length && MATH_OPEN.test(lines[i]))) {
       para.push(lines[i++]);
     }
     if (!para.length) { para.push(lines[i++]); }      // 兜底: 绝不空转

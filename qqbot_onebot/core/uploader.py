@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import random
 import subprocess
 import tempfile
 import time
@@ -40,8 +41,9 @@ MD5_10M_BYTES = 10002432
 # file_info 缓存提前失效的余量(秒)
 CACHE_SAFETY_SECONDS = 300
 
-# 可原地重试的错误码(抖动/超时/限频), 仍失败才回落 URL 上传
-RETRYABLE_CODES = {40093001, 850027, 40034100, 40034106, 40054003, 11244, 22009}
+# 可原地重试的错误码, 仍失败才回落 URL 上传. 平台只让重试 5xxxxxxx(另算); 850027 表外,
+# 实测重试 43 次过了 42 次. 限频类不在这里重试: 0.5 秒后再打正是平台要处罚的重试风暴
+RETRYABLE_CODES = {40093001, 850027, 40034106}
 UPLOAD_RETRIES = 2
 
 
@@ -215,10 +217,11 @@ class MediaUploader:
                             chat_type, peer_openid, file_type, data, name)
                     except QQApiError as exc:
                         last = exc
-                        if (exc.code not in RETRYABLE_CODES
+                        if (not (exc.code in RETRYABLE_CODES
+                                 or 50000000 <= exc.code <= 59999999)
                                 or attempt == UPLOAD_RETRIES):
                             raise
-                        delay = 0.5 * (attempt + 1)
+                        delay = 0.5 * (2 ** attempt) * (1 + random.random() * 0.5)
                         logger.warning("[%s] 直传失败(%s), %.1fs 后重试 %d/%d",
                                        self.bot.appid, exc.code, delay,
                                        attempt + 1, UPLOAD_RETRIES)

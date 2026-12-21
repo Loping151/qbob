@@ -3,8 +3,8 @@
 入站管线顺序:
 1. 记账(id 映射/成员缓存/消息入库), 无论是否合规都做;
 2. 合规总闸(按群): 主动消息已开通 且 接收全部消息, 否则全静默(含内置指令).
-   主动消息看 bot_state 或 GROUP_MSG_RECEIVE/REJECT 事件; 接收全部看
-   recv_msg_setting=all 或"收到过非 @ 群消息"(改设置平台不推事件). 谁更晚听谁的;
+   主动消息看 bot_state 或主动发言开关事件; 接收全部看
+   recv_msg_setting=all、接收范围事件或"收到过非 @ 群消息". 谁更晚听谁的;
 3. 内置指令 —— 不受黑白名单限制, 消费后不转发;
 4. 黑白名单(群默认白名单, 私聊默认黑名单);
 5. 构造 OneBot 事件广播给所有 onebot 端点.
@@ -57,14 +57,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("qqbot.bot")
 
-STATE_REFRESH_MIN_INTERVAL = 30  # 秒/群, bot_state 回查节流(接口限 30 QPM)
+STATE_REFRESH_MIN_INTERVAL = 30  # 秒/群, bot_state 回查节流
 # 未知态(接口从未成功且无开关事件)的失败退避, 到期由下一条群消息驱动重查;
 # 否则一次瞬时失败就让合规群永久静默.
 STATE_FAILURE_RETRY_INTERVAL = 60
-# 每 bot 的 bot_state 全局预算(平台限 30 QPM, 留余量), 挡跨群聚合风暴;
-# 超额按一次失败处理(推迟), 不打接口.
-BOT_STATE_QPM_BUDGET = 24
-# bot 被提成管理员平台不推事件; 需要角色时缓存超过这个时长就刷一次.
+# 每 bot 的 bot_state 全局预算(平台限 30 QPS, 2026-12-18 文档由 30 QPM 上调; 留足余量),
+# 挡跨群聚合风暴; 超额按一次失败处理(推迟), 不打接口.
+BOT_STATE_QPM_BUDGET = 300
+# 角色变更事件(GROUP_MEMBER_ROLE_CHANGE)可能丢; 需要角色时缓存超过这个时长就刷一次.
 ROLE_FRESH_SECONDS = 300
 # 连续多少轮 invalid appid or secret 后自动禁用(这种错误不会自愈)
 CREDENTIAL_DISABLE_AFTER = 3
@@ -866,6 +866,9 @@ class BotInstance:
                 state.inferred_recv_all = True
                 await self._persist_peer_state("group", group_openid, state)
 
+    async def set_private_proactive(self, openid: str, allowed: bool) -> None:
+        await self._set_proactive_flag("private", openid, allowed)
+
     def peer_allows_proactive(self, chat_type: str, openid: str) -> bool:
         state = self._peer_states.get((chat_type, openid))
         if state is None:
@@ -1019,7 +1022,8 @@ class BotInstance:
     _EVENT_CREDENTIAL_TYPES = {
         "GROUP_MEMBER_ADD", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST",
         "GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE", "GROUP_MSG_REJECT",
-        "FRIEND_ADD", "C2C_MSG_RECEIVE", "C2C_MSG_REJECT", "INTERACTION_CREATE",
+        "GROUP_BOT_RECV_SCOPE_CHANGE", "FRIEND_ADD", "C2C_MSG_RECEIVE", "C2C_MSG_REJECT",
+        "INTERACTION_CREATE",
     }
 
     async def _record_event_credential(self, event_type: str, data: dict,
@@ -2098,7 +2102,8 @@ class BotInstance:
         self.unparsed.record("SUBSCRIBE_MESSAGE_STATUS", "订阅状态变更(仅记录)",
                              data, self.appid)
 
-    # 群主开关"机器人主动发言" / 用户开关私聊主动消息 -> 免查询更新缓存
+    # 群主开关"机器人主动发言" / 用户开关私聊主动消息 -> 免查询更新缓存.
+    # GROUP_MSG_RECEIVE/REJECT 文档已下线(由 GROUP_BOT_PROACTIVE_MSG_CHANGE 取代), 还推就照收
 
     async def _on_group_msg_receive(self, data: dict) -> None:
         openid = data.get("group_openid", "")

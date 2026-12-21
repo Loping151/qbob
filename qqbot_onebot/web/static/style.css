@@ -1386,3 +1386,13 @@ a.seg-card:hover, .seg-fwd:not(.gone):hover { border-color: var(--accent); }
 .ep-tools + .hint { margin-top: 0; }
 .ep-preset { display: inline-flex; gap: 6px; align-items: center; }
 .ep-preset select { width: auto; min-width: 8em; padding: 3px 8px; font-size: 12.5px; }
+
+/* LaTeX 公式(vendor/temml 排成 MathML) */
+.md-math { font-family: "Cambria Math", "STIX Two Math", "Noto Sans Math", math; }
+.md-math-block { display: block; overflow-x: auto; text-align: center; margin: 4px 0; }
+/* 自动建议(扩展段 suggest), 只有私聊有 */
+.seg-suggests { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 6px; }
+.seg-suggest {
+  font-size: 12.5px; padding: 3px 10px; border-radius: 10px;
+  background: var(--bg, #f3f4f6); border: 1px solid var(--border); color: inherit;
+}
