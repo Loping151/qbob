@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from .. import __version__
 from ..core import avatars, cdnkeys
-from ..core.sender import POKE_TEXT, SendError
+from ..core.sender import POKE_TEXT, VIOLATION_CODES, SendError
 from ..qq.api import RECALL_GONE_CODES, REMOVE_DENIED_CODES, QQApiError
 from .segments import emoji_of, segments_to_cq
 
@@ -92,6 +92,8 @@ async def dispatch_action(bot: "BotInstance", raw_action: str, params: dict) -> 
     except QQApiError as exc:
         logger.warning("[%s] %s%s 失败 qq api %s: %s", bot.appid, name, _target(params),
                        exc.code, exc.message)
+        if exc.code in VIOLATION_CODES:
+            return failed(1400, f"qq api {exc.code}: {exc.message}")
         return failed(1500 if exc.status >= 500 else 1404,
                       f"qq api {exc.code}: {exc.message}")
     except Exception as exc:

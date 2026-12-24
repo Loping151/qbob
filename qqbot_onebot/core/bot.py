@@ -2103,7 +2103,8 @@ class BotInstance:
                              data, self.appid)
 
     # 群主开关"机器人主动发言" / 用户开关私聊主动消息 -> 免查询更新缓存.
-    # GROUP_MSG_RECEIVE/REJECT 文档已下线(由 GROUP_BOT_PROACTIVE_MSG_CHANGE 取代), 还推就照收
+    # GROUP_MSG_RECEIVE/REJECT 文档已下线(写的是并入 GROUP_BOT_RECV_SCOPE_CHANGE), 还推就照收;
+    # 主动发言开关现在由 GROUP_BOT_PROACTIVE_MSG_CHANGE 报
 
     async def _on_group_msg_receive(self, data: dict) -> None:
         openid = data.get("group_openid", "")

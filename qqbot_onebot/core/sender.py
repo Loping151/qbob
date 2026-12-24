@@ -107,13 +107,17 @@ BAD_MESSAGE_CODES = {304061, 340069, 305007, 304064, 304080,
                      40054007, 40054005, 40034006, 40034029,
                      40034106, 40034108, 40034109,
                      40054018, 40034122, 40034123, 304062, 50059}
+# 内容违规(发送 / 媒体上传). 后端插件靠 message 里的错误码与「内容违规」认它并换图、换说法:
+# 一律 1400 原样报回去, 同样的内容不换个形态再交一次, 也不吞成文字兜底
+VIOLATION_CODES = {40034006, 40093004}
 # markdown 不被接受时降级为纯文本重发. 必须收全, 漏一个就整条发不出去
 MARKDOWN_REJECT_CODES = {22006, 304004, 304036, 40034127,
                          40034008, 40034009, 40034010, 40034011, 40034124,
                          40034104, 40034021}          # 后两个表外
 # 图文卡片被拒时改发文字. 表外实测: 封面平台拉不到 / 字段不合法 / 缺 card(HTTP 500);
-# 别的 4xx 只要不是会话级错误也改发(见 _send_one)
-CARD_REJECT_CODES = {40034141, 40011021, 305011}
+# 别的 4xx 只要不是会话级错误也改发(见 _send_one). 40034006 违规多在封面, 文字版不带封面,
+# 实测都发得出去; 文字也违规就照常报违规
+CARD_REJECT_CODES = {40034141, 40011021, 305011, 40034006}
 FILE_TYPE_IMAGE, FILE_TYPE_VIDEO, FILE_TYPE_VOICE, FILE_TYPE_FILE = 1, 2, 3, 4
 
 _MD_BLOCK_START = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\||```|(?:\*\s*){3,}$)")
@@ -239,10 +243,10 @@ AT_ALL_TEXT = "@全体成员"
 # 转图时要摘出来单发的 at 标签(只在 markdown 里生效, 塞不进图)
 _AT_USER_TAG_RE = re.compile(r'<qqbot-at-user\s+id="[^"]*"\s*/?>|<qqbot-at-everyone\s*/?>')
 _AT_ALL_TAG_RE = re.compile(r"<qqbot-at-everyone\s*/?>")
-# 会话级错误: 换个消息形态也照样失败(@全体换文本、卡片换文字都不该重发)
+# 换个消息形态也照样失败的错误(会话级的, 以及内容违规): @全体换文本、markdown 换纯文本都不该重发
 _SESSION_CODES = (URL_BLOCK_CODES | RATE_LIMIT_CODES | PROACTIVE_DENIED_CODES
                   | PASSIVE_EXPIRED_CODES | NOT_IN_GROUP_CODES | MUTED_CODES
-                  | PEER_REFUSED_CODES | TRANSIENT_CODES)
+                  | PEER_REFUSED_CODES | TRANSIENT_CODES | VIOLATION_CODES)
 
 
 def _beijing_day() -> str:
@@ -1720,6 +1724,9 @@ class Sender:
                 if exc.code in NOT_IN_GROUP_CODES:
                     # 上传先于发送撞到「bot 不在群」: 与发送同一处理, 别回 1500 让后端以为媒体被拒
                     raise self._not_in_group(chat_type, peer_openid, exc) from exc
+                if exc.code in VIOLATION_CODES:
+                    self.bot.note_send_error("bad_message", exc.code, peer_openid)
+                    raise SendError(1400, f"media upload failed: {exc}") from exc
                 if file_type == FILE_TYPE_FILE:
                     # 文件上传被拒 -> 文本兜底; 本地引用只报名字
                     shown = url if url.startswith(("http://", "https://")) else ""
@@ -1797,6 +1804,10 @@ class Sender:
                         return await self._send_one(
                             chat_type, peer_openid, plain, prefer_mid, cdn_urls,
                             slot=await self._drop_slot(chat_type, peer_openid, slot, exc2))
+                    elif exc2.code in VIOLATION_CODES:
+                        self.bot.note_send_error("bad_message", exc2.code, peer_openid)
+                        raise SendError(
+                            1400, f"消息不合法: {exc2.code} {exc2.message}") from exc2
                     else:
                         raise SendError(
                             1500 if exc2.status >= 500 else 1404,
