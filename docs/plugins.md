@@ -91,6 +91,15 @@ async def add_signature(ctx, message):
 
 `ctx.bot` 下的对象是框架内部实现, 没有兼容承诺; 用之前看一眼源码。
 
+### 在 markdown 里放图
+
+群聊里 `await ctx.bot.sender.md_image(ctx.peer_openid, 图片字节, size=(宽, 高))` 把图传给平台, 返回
+`(能直接写进 markdown 的 "![图片 #宽px #高px](直链)", 直链)`; `size` 是显示大小, 不给按原图; 比例跟原图不同时客户端居中裁切, 点开仍是整张。返回 `None`
+就是没把握显示出来(近 45 分钟没收到过群图、格式不是 PNG/JPEG/GIF、太大压不下来等), 要自己备好退路:
+平台拉不到图不报错, 群里只看到破图。同一行写几张就横着排, 也能放进表格。
+
+别的写法的 markdown 图片(外站地址、不带宽高)会被抽出来当原生图片另发。
+
 ## 下发不了的消息
 
 框架收到消息但不交给 OneBot 后端时, 调 `message_blocked`:

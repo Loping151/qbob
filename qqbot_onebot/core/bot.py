@@ -1768,9 +1768,11 @@ class BotInstance:
         mid = await self.store.record_incoming(
             self.appid, "group", group_openid, group_virtual, user_virtual,
             qq_msg_id, segments, sender, ts, msg_idx=self._msg_idx_of(data),
+            # 群里用戳一戳的 id 回复, 平台会自动 @ 戳的人: 改用群里别的消息, 没有就走主动
+            credential=poked is None,
         )
         if poked is not None:
-            # 只发通知, 不再当文字消息下发; 照常落库是为了去重和被动回复
+            # 只发通知, 不再当文字消息下发; 照常落库是为了去重
             if poked.get("is_you") or poked["id"] == state.bot_openid:
                 target = self.self_id
             else:

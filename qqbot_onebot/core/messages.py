@@ -146,7 +146,9 @@ class MessageStore:
         sender: dict,
         ts: int,
         msg_idx: str = "",
+        credential: bool = True,
     ) -> int:
+        """credential=False: 不拿它的消息 id 做被动回复凭据."""
         mid = await self._alloc_mid()
         window = GROUP_PASSIVE_WINDOW if chat_type == "group" else C2C_PASSIVE_WINDOW
         budget = GROUP_PASSIVE_BUDGET if chat_type == "group" else C2C_PASSIVE_BUDGET
@@ -159,7 +161,8 @@ class MessageStore:
                 mid, bot_appid, "in", chat_type, peer_openid, peer_virtual,
                 user_virtual, qq_msg_id, msg_idx,
                 json.dumps(sanitize_segments(segments), ensure_ascii=False),
-                json.dumps(sender, ensure_ascii=False), ts, ts + window, budget,
+                json.dumps(sender, ensure_ascii=False), ts,
+                ts + window if credential else 0, budget if credential else 0,
             ),
         )
         return mid
