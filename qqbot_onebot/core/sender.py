@@ -76,6 +76,8 @@ COVER_FETCH_MAX = 30 * 1024 * 1024
 # 超过的先压, 偶发的靠重试(见 IMAGE_REHOST_CODE)
 MD_IMAGE_FORMATS = {"PNG", "JPEG", "GIF"}
 MD_IMAGE_MAX = 2500 * 1000
+# 图文混排里的图整张缩进这个框(宽, 高 px), 免得占满屏幕; 手机上最宽约 248, 标原图大小就是撑满
+MD_IMAGE_BOX = (240, 180)
 # 高宽比超过这个的长图整张缩小只剩一条细线, 改标成这个大小(px): 客户端居中裁切, 点开是整张
 MD_LONG_RATIO = 3
 MD_LONG_SIZE = (90, 120)
@@ -1799,16 +1801,18 @@ class Sender:
             blob = await asyncio.to_thread(path.read_bytes)
         else:
             blob = await self._fetch_bytes(cdnkeys.refresh(url))
-        done = await self.md_image(peer_openid, blob) if blob else None
+        done = await self.md_image(peer_openid, blob, box=MD_IMAGE_BOX) if blob else None
         if done is None:
             return ""
         shown, cdn_urls[url] = done
         return shown
 
     async def md_image(self, group_openid: str, blob: bytes,
-                       size: tuple[int, int] | None = None) -> tuple[str, str] | None:
+                       size: tuple[int, int] | None = None,
+                       box: tuple[int, int] | None = None) -> tuple[str, str] | None:
         """图片 -> (能写进群聊 markdown 的 ![..](..), 直链); size: 显示的宽高, 不给按原图(长图
         按 MD_LONG_SIZE); 比例跟原图不同时客户端居中裁切, 点开仍是整张.
+        box: 没给 size 时, 比它大的按比例缩进这个框.
 
         传到群里取 CDN 直链, 发送时平台再转存(失败的重试与改发见 _send_one). 稍有不稳就返回 None
         让调用方另想办法: 没有新鲜 rkey、格式没实测过、压不到能转存的大小、直链取不到.
@@ -1837,6 +1841,9 @@ class Sender:
             return None
         if size is None and height > width * MD_LONG_RATIO:
             size = MD_LONG_SIZE
+        if size is None and box:
+            scale = min(1, box[0] / width, box[1] / height)
+            size = max(1, round(width * scale)), max(1, round(height * scale))
         width, height = size or (width, height)
         return f"![图片 #{width}px #{height}px]({link})", link
 
