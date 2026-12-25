@@ -71,11 +71,13 @@ PAGE_UPLOAD_CONCURRENCY = 8
 _ACQUIRE = object()
 # 做卡片封面时拉原图的大小上限
 COVER_FETCH_MAX = 30 * 1024 * 1024
-# 写进 markdown 的图只认实测过的格式, 之外的单独发.
+# 写进 markdown 的图只用实测过的格式, 之外的(WEBP 等)先转, 动图转不了的单独发.
 # 大小: 平台转存像是限时, 越大越容易失败(2MB 上下偶尔一张, 5MB 四张坏一张, 10MB 以上全坏),
 # 超过的先压, 偶发的靠重试(见 IMAGE_REHOST_CODE)
 MD_IMAGE_FORMATS = {"PNG", "JPEG", "GIF"}
 MD_IMAGE_MAX = 2500 * 1000
+# 动图压不了, 放宽到这么大: 2.8~7.3MB 的 6 张 GIF 各发 3 次都一次转存成功
+MD_MOVING_MAX = 8000 * 1000
 # 图文混排里的图整张缩进这个框(宽, 高 px), 免得占满屏幕; 手机上最宽约 248, 标原图大小就是撑满
 MD_IMAGE_BOX = (240, 180)
 # 高宽比超过这个的长图整张缩小只剩一条细线, 改标成这个大小(px): 客户端居中裁切, 点开是整张
@@ -446,23 +448,28 @@ def _defang_urls(text: str) -> str:
 
 
 def _fit_md_image(blob: bytes) -> tuple[bytes, int, int] | None:
-    """能写进 markdown 的图 -> (字节, 显示的宽, 高); 太大的压成 JPEG, 压不下来(动图不压)、
-    格式不在列或认不出返回 None."""
+    """能写进 markdown 的图 -> (字节, 显示的宽, 高); 格式不在列的转成 JPEG(透明的转 PNG), 太大的
+    压成 JPEG; 压不下来、认不出, 或是要转要压的动图返回 None."""
     try:
         from PIL import Image, ImageOps  # noqa: PLC0415
         with Image.open(io.BytesIO(blob)) as src:
-            if src.format not in MD_IMAGE_FORMATS:
-                return None
+            known = src.format in MD_IMAGE_FORMATS
+            moving = getattr(src, "is_animated", False)
             width, height = src.size
             if src.getexif().get(0x0112, 1) >= 5:       # 拍的时候横竖颠倒, 显示时转正
                 width, height = height, width
-            if len(blob) <= MD_IMAGE_MAX:
+            if known and len(blob) <= (MD_MOVING_MAX if moving else MD_IMAGE_MAX):
                 return blob, width, height
-            if getattr(src, "is_animated", False):
+            if moving:
                 return None
             flat = ImageOps.exif_transpose(src)
             if flat.has_transparency_data:
                 img = flat.convert("RGBA")
+                if not known:
+                    out = io.BytesIO()
+                    img.save(out, "PNG")
+                    if out.tell() <= MD_IMAGE_MAX:
+                        return out.getvalue(), width, height
                 flat = Image.new("RGB", img.size, (255, 255, 255))
                 flat.paste(img, mask=img.getchannel("A"))
             flat = flat.convert("RGB")
