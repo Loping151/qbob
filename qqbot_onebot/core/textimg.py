@@ -137,8 +137,8 @@ _BLOCK_START = re.compile(r"^\s{0,3}(?:```|#{1,6}\s|[-*+]\s|\d+\.\s|>|\|)")
 _HR = re.compile(r"^\s{0,3}([-*_])\s*(?:\1\s*){2,}$")
 _TABLE_SPLIT = re.compile(r"^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$")
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
-_OL_ITEM = re.compile(r"^\s*\d+\.\s+(.*)$")
-_UL_ITEM = re.compile(r"^\s*[-*+]\s+(.*)$")
+_OL_ITEM = re.compile(r"^\s*(\d+)\.\s+(.*)$")
+_UL_ITEM = re.compile(r"^\s*([-*+])\s+(.*)$")
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 _QUOTE = re.compile(r"^\s{0,3}>")
 
@@ -234,7 +234,7 @@ def md_to_html(source: str) -> str:
             out.append(f"<table><thead><tr>{head_html}</tr></thead>"
                        f"<tbody>{body_html}</tbody></table>")
             continue
-        ordered = bool(_OL_ITEM.match(line))
+        ordered = _OL_ITEM.match(line)
         item_re = _OL_ITEM if ordered else _UL_ITEM
         if item_re.match(line):
             items: list[str] = []
@@ -242,10 +242,11 @@ def md_to_html(source: str) -> str:
                 m = item_re.match(lines[i])
                 if not m:
                     break
-                items.append(f"<li>{_inline(m.group(1))}</li>")
+                items.append(f"<li>{_inline(m.group(2))}</li>")
                 i += 1
-            tag = "ol" if ordered else "ul"
-            out.append(f"<{tag}>{''.join(items)}</{tag}>")
+            # 编号从原文的数字起: 中间隔了正文的列表会断成几段
+            head, tag = (f'ol start="{int(ordered.group(1))}"', "ol") if ordered else ("ul", "ul")
+            out.append(f"<{head}>{''.join(items)}</{tag}>")
             continue
         # 段落: 单换行也断行(插件按纯文本习惯)
         para: list[str] = []

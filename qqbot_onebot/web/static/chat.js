@@ -1101,7 +1101,7 @@ function renderMarkdown(src) {
           .join("")}</tbody></table>`);
       continue;
     }
-    const ordered = /^\s*\d+\.\s+/.test(line);
+    const ordered = /^\s*(\d+)\.\s+/.exec(line);
     if (ordered || /^\s*[-*+]\s+/.test(line)) {
       const item = ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
       const items = [];
@@ -1112,7 +1112,8 @@ function renderMarkdown(src) {
         i++;
       }
       const tag = ordered ? "ol" : "ul";
-      out.push(`<${tag} class="md-list">${items.join("")}</${tag}>`);
+      const start = ordered ? ` start="${Number(ordered[1])}"` : "";
+      out.push(`<${tag} class="md-list"${start}>${items.join("")}</${tag}>`);
       continue;
     }
     // 段落: 到空行或下一个块级为止; 单换行即断行(sender 会补 markdown 硬换行)
