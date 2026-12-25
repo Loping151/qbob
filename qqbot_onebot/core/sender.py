@@ -4,12 +4,13 @@
 - msg_type: 0 纯文本 / 2 markdown / 7 富媒体 / 8 图文卡片(见 cards); 7 可带 content -> 图文同一气泡.
 - markdown 与 media 不能共存(图片被静默吞掉); 7 再带 markdown -> 22006.
 - <qqbot-at-user/> 与 <qqbot-cmd-input/enter/> 只在 msg_type=2 生效, 进纯文本会坏
-  => "@某人 + 图片" 要同一气泡, 图得写成 markdown 图片(见 _join_image), 群里才行; 写不成就拆两条.
-- markdown 图片: 要带宽高; 平台发送时转存, 之后地址失效也不影响; 拉不到不报错, 群里显示破图.
+  => "@某人 + 图片" 要同一气泡, 图得写成 markdown 图片(见 _embed_images), 群里才行; 写不成就拆两条.
+- markdown 图片: 要带宽高; 平台发送时转存, 之后地址失效也不影响; 拉不到默认不报错、群里显示破图(见 IMAGE_REHOST_CODE).
 - 群聊不认 <qqbot-cmd-enter/>(整条 40034106) => 群聊出站换成 <qqbot-cmd-input/>.
 - 引用回复的 message_reference.message_id 只认 msg_idx(REFIDX_xxx).
 
-图文配对(见 group_items): 首段是文本 -> 文字归后面最近的图, 末尾多出的单独发;
+群里图文混排整段写成一条 markdown; 私聊、markdown 关闭或图写不进去时一条富媒体只能带一张图,
+配对规则(见 group_items): 首段是文本 -> 文字归后面最近的图, 末尾多出的单独发;
 首段是图片 -> 文字归前面最近的图.
 
 降级:
@@ -77,6 +78,8 @@ MD_IMAGE_FORMATS = {"PNG", "JPEG", "GIF"}
 MD_IMAGE_MAX = 2500 * 1000
 # 高宽比超过这个的长图在 markdown 里只剩一条细线, 单独发
 MD_IMAGE_MAX_RATIO = 3
+# 一条 markdown 里最多写几张, 多的单独发
+MD_IMAGE_MAX_COUNT = 8
 # 平台语音时长上限 300 秒(2026-11-02 只上传不发送实测: 300 收, 301 起 40093013
 # 「上传音频时长超过限制」); 留 1 秒余量, 超出的截掉, 别让整首歌发不出去
 VOICE_MAX_SECONDS = 299
@@ -538,23 +541,33 @@ class MessagePlan:
                 and not any(i["kind"] == "card" for i in self.items))
 
 
-def _paired(payloads: list[dict]) -> list[dict]:
-    """markdown 与图片各一条, 标成一对(见 Sender._join_images)."""
-    pair = object()
-    for payload in payloads:
-        payload["_pair"] = pair
-    return payloads
+class _Unjoin(Exception):
+    """图写在 markdown 里的那条发不出去: 换成 payload["_parts"] 逐条发, 第一条接着用这次的回复名额."""
+
+    def __init__(self, slot) -> None:
+        self.slot = slot
+
+
+def _unjoined(payload: dict) -> list[dict]:
+    """图文合成一条的 -> 原来的各条, 引用挂到第一条; 别的就是它自己."""
+    parts = payload.get("_parts") or [payload]
+    if "message_reference" in payload:
+        parts[0]["message_reference"] = payload["message_reference"]
+    return parts
 
 
 def merge_text_items(first: dict | None, second: dict) -> dict:
     if first is None:
         return dict(second)
-    return {
+    merged = {
         "kind": "text",
         "plain": first["plain"] + second["plain"],
         "md": first["md"] + second["md"],
         "has_at": first["has_at"] or second["has_at"],
     }
+    if "parts" in first or "parts" in second:       # 写进了图: 记着原来是哪几条
+        merged["parts"] = first.get("parts", [first]) + second.get("parts", [second])
+    return merged
 
 
 _MEDIA_SEG_TYPES = ("image", "mface", "record", "video", "file")
@@ -706,7 +719,7 @@ def group_items(items: list[dict]) -> list[dict]:
             else:
                 groups.append({"text": pending, "media": item, "text_first": True})
                 pending = None
-        if pending is not None and pending["plain"].strip():
+        if pending is not None and (pending["plain"].strip() or "parts" in pending):
             groups.append({"text": pending, "media": None, "text_first": True})
     else:
         for item in items:
@@ -1429,13 +1442,17 @@ class Sender:
 
         async with self._lock_for(chat_type, peer_openid):
             payloads: list[dict] = []
+            # 媒体上传后拿到的 QQ CDN 地址: 托管 URL -> 带新鲜 rkey 的直链
+            cdn_urls: dict[str, str] = {}
             # 卡片单独成条, 把前后的文字/图片隔成各自配对
             for is_card, run in itertools.groupby(items, key=lambda i: i["kind"] == "card"):
                 if is_card:
                     payloads.extend(self._card_payload(i, chat_type) for i in run)
                     continue
-                for group in group_items(list(run)):
-                    payloads.extend(self._group_to_payloads(group, chat_type))
+                run = list(run)
+                if chat_type == "group":
+                    run = await self._embed_images(run, peer_openid, cdn_urls)
+                payloads.extend(self._run_to_payloads(run, chat_type))
             if reference and payloads:
                 payloads[0]["message_reference"] = reference
             if plan.suggestions:
@@ -1447,36 +1464,42 @@ class Sender:
                 # 群里自动建议不显示(也没发), 记录里不留, 管理台与 QQ 里看到的一致
                 recorded = [seg for seg in recorded
                             if not (isinstance(seg, dict) and seg.get("type") == "suggest")]
-            # 媒体上传后拿到的 QQ CDN 地址: 托管 URL -> 带新鲜 rkey 的直链
-            cdn_urls: dict[str, str] = {}
             if text_image:
                 # 单条消息体交给 payload_out 插件
                 ctx = HookContext(self.bot, chat_type, peer_openid)
                 expanded: list[dict] = []
                 for payload in payloads:
-                    out = await plugins.first("payload_out", ctx, payload)
-                    expanded.extend(out if out is not None else [payload])
+                    # 图文合成一条的让插件逐条看原来的; 有改动(长文转图等)就分开发
+                    parts = _unjoined(payload)
+                    outs = [await plugins.first("payload_out", ctx, part) for part in parts]
+                    if all(out is None for out in outs):
+                        expanded.append(payload)
+                    else:
+                        for part, out in zip(parts, outs):
+                            expanded.extend([part] if out is None else out)
                 payloads = expanded
-            payloads = await self._join_images(payloads, chat_type, peer_openid, cdn_urls)
             if wakeup and len(payloads) > 1:
                 # 平台每个周期只收一条, 拆开发的话后几条必被拒, 名额还白用掉
                 raise SendError(
                     1400, f"互动召回一个周期只能发一条, 这条消息要拆成 {len(payloads)} 条")
-            for index, payload in enumerate(payloads):
-                qq_id, ref_idx = await self._send_one(
-                    chat_type, peer_openid, payload,
-                    prefer_mid=plan.prefer_reply_mid if index == 0 else None,
-                    cdn_urls=cdn_urls, wakeup=wakeup,
-                )
+            queue, sent, slot = list(payloads), 0, _ACQUIRE
+            while queue:
+                payload = queue.pop(0)
+                try:
+                    qq_id, ref_idx = await self._send_one(
+                        chat_type, peer_openid, payload,
+                        prefer_mid=plan.prefer_reply_mid if sent == 0 else None,
+                        cdn_urls=cdn_urls, slot=slot, wakeup=wakeup,
+                    )
+                except _Unjoin as exc:
+                    queue[:0], slot = _unjoined(payload), exc.slot
+                    continue
+                slot = _ACQUIRE
                 # 记下媒体字节大小: 引用 idx 对不上时按大小归属
-                sizes: list[int] = []
-                media = (payload.get("_image_fallback") or payload).get("_media")
-                if media:
-                    size = self.bot.media.size_of_url(media[1])
-                    if size:
-                        sizes.append(size)
+                sizes = [size for part in payload.get("_parts") or [payload] if part.get("_media")
+                         and (size := self.bot.media.size_of_url(part["_media"][1]))]
                 # 首条记完整逻辑消息; 后续分片记本片实际内容(卡片被拒就是改发的文字)
-                segments = (recorded if index == 0
+                segments = (recorded if sent == 0
                             else self._payload_segments(payload.get("_fell_back", payload)))
                 mid = await self.bot.store.record_outgoing(
                     self.bot.appid, chat_type, peer_openid, peer_virtual,
@@ -1489,6 +1512,7 @@ class Sender:
                 )
                 if first_mid is None:
                     first_mid = mid
+                sent += 1
             assert first_mid is not None
             if cdn_urls:
                 # 落库与自身消息回报给 QQ CDN 直链而非自家 /media(省回源流量);
@@ -1498,7 +1522,7 @@ class Sender:
                 recorded = _swap_media_urls(normalize_message(message), swap)
                 await self.bot.store.update_content(first_mid, recorded)
             # 转发摊平成多条时附一条撤回提示, 引用它可整批撤回(见 builtin/recall.py)
-            if is_forward and len(payloads) > 2 and self._option("recall_hint", True):
+            if is_forward and sent > 2 and self._option("recall_hint", True):
                 role = (await self.bot.group_role(peer_openid)
                         if chat_type == "group" else "")
                 await self._append_recall_hint(
@@ -1567,11 +1591,11 @@ class Sender:
                 self.bot.self_id, self.bot.self_id, mid, segments, sender, ts)
         await self.bot.emit(event, raw=False)
 
-    async def _maybe_imagify(self, payload: dict,
-                             min_chars: int = TEXT_IMAGE_MIN_CHARS) -> list[dict]:
+    async def _maybe_imagify(self, payload: dict, min_chars: int = TEXT_IMAGE_MIN_CHARS,
+                             peer_openid: str = "") -> list[dict]:
         """单条文本超过阈值 -> 渲染成图片, 链接另发一条(图里点不了).
 
-        @ 标签摘出来跟图配成一对(见 _join_images); 含兑换码、指令标签或公式的不转图; 渲染失败原样发文本.
+        @ 标签摘出来, 与图合成一条(合不成就发在图前面); 含兑换码、指令标签或公式的不转图; 渲染失败原样发文本.
         """
         # 带自动建议的不转: 建议只能挂在文字消息上
         if (payload.get("_media") or payload.get("msg_type") not in (0, 2)
@@ -1603,7 +1627,12 @@ class Sender:
         image = {"msg_type": 7, "_media": (FILE_TYPE_IMAGE, url, "", token)}
         out = [image]
         if at_tags:
-            out = _paired([{"msg_type": 2, "markdown": {"content": " ".join(at_tags)}}, image])
+            tags = " ".join(at_tags)
+            out = [{"msg_type": 2, "markdown": {"content": tags}}, image]
+            done = peer_openid and await self.md_image(
+                peer_openid, png, max_ratio=MD_IMAGE_MAX_RATIO)
+            if done:
+                out = [{"msg_type": 2, "markdown": {"content": f"{tags}\n\n{done[0]}"}, "_parts": out}]
         if links:
             # 链接单发, [n] 与图里的角标对应; markdown 不可用就发裸链接
             plain = "\n".join(f"[{i + 1}] {u}" for i, u in enumerate(links))
@@ -1643,8 +1672,9 @@ class Sender:
     @staticmethod
     def _payload_segments(payload: dict) -> list[dict]:
         """物理消息 payload -> 可读的 OneBot 段(用于第 2+ 分片的落库)."""
+        if payload.get("_parts"):       # 图写进 markdown 的按原来的文字、图片记
+            return [seg for part in payload["_parts"] for seg in Sender._payload_segments(part)]
         segments: list[dict] = []
-        payload = payload.get("_image_fallback") or payload      # 图写进 markdown 的按图文记
         if payload.get("msg_type") == 8:
             content = (payload.get("card") or {}).get("content") or {}
             return [{"type": "share", "data": {
@@ -1678,8 +1708,8 @@ class Sender:
     def _group_to_payloads(self, group: dict, chat_type: str) -> list[dict]:
         """一个"文字+图片"分组 -> 1~2 个平台消息(markdown 与 media 不能共存).
 
-        纯文本 + 图片 -> 一条 msg_type=7 带 content; 需要 markdown 的 -> 两条, 保序,
-        标成一对(_pair)待 _join_images 合成一条.
+        纯文本 + 图片 -> 一条 msg_type=7 带 content; 需要 markdown 的 -> 两条, 保序.
+        图已写进文字的(见 _embed_images)发不出去时换回的各条备在 _parts.
         """
         text_item, media_item = group["text"], group["media"]
         media_payload = (
@@ -1694,7 +1724,10 @@ class Sender:
         plain = text_item["plain"].strip()
         md = text_item["md"].strip()
         if not plain:
-            return [media_payload] if media_payload else []
+            # 没有字, 只有写成 markdown 的图: 用不着 markdown, 按原来的图片发
+            pictures = self._run_to_payloads(text_item.get("parts", []), chat_type)
+            media = [media_payload] if media_payload else []
+            return pictures + media if group["text_first"] else media + pictures
 
         # @ 只能靠 markdown 标签实现, 且仅群聊有效
         use_at = (text_item["has_at"] and chat_type == "group"
@@ -1705,7 +1738,8 @@ class Sender:
         shortened = md != plain
         # markdown 消息里的 LaTeX 公式 QQ 会排版, 纯文本里不会: 带公式的也走 markdown
         use_md = self.bot.markdown_enabled and (
-            use_at or has_cmd or looks_like_markdown(plain) or has_math(plain)
+            "parts" in text_item or use_at or has_cmd
+            or looks_like_markdown(plain) or has_math(plain)
             or (shortened and media_payload is None))
 
         if use_md:
@@ -1717,6 +1751,9 @@ class Sender:
                 # 降级重发时标签也还原成指令原文
                 "_plain_fallback": strip_markdown(strip_cmd_tags(plain)),
             }
+            if "parts" in text_item:
+                del text_payload["_plain_fallback"]
+                text_payload["_parts"] = self._run_to_payloads(text_item["parts"], chat_type)
         else:
             # markdown 关着时标签点不了, 还原成指令原文
             text_payload = {"msg_type": 0, "content": strip_cmd_tags(plain)}
@@ -1724,30 +1761,49 @@ class Sender:
         if media_payload is None:
             return [text_payload]
         if text_payload["msg_type"] == 0:
-            # 图文合并: 文字塞进富媒体的 content, 一个气泡
+            # 图文合并: 文字塞进富媒体的 content, 一个气泡(客户端总把字放在图下面)
             media_payload["content"] = text_payload["content"]
             return [media_payload]
-        return _paired([text_payload, media_payload] if group["text_first"]
-                       else [media_payload, text_payload])
+        return ([text_payload, media_payload] if group["text_first"]
+                else [media_payload, text_payload])
 
-    async def _join_images(self, payloads: list[dict], chat_type: str, peer_openid: str,
-                           cdn_urls: dict[str, str]) -> list[dict]:
-        """标成一对的 markdown + 图片合成一条; 合不成的照旧两条."""
-        out: list[dict] = []
-        for payload in payloads:
-            pair = payload.pop("_pair", None)
-            before = out[-1] if out else {}
-            if pair is None or before.get("_pair_open") is not pair:
-                if pair is not None:
-                    payload["_pair_open"] = pair
-                out.append(payload)
-                continue
-            before.pop("_pair_open")
-            joined = await self._join_image(before, payload, chat_type, peer_openid, cdn_urls)
-            out[-1:] = [joined] if joined else [before, payload]
-        for payload in out:
-            payload.pop("_pair_open", None)
-        return out
+    def _run_to_payloads(self, run: list[dict], chat_type: str) -> list[dict]:
+        return [payload for group in group_items(run)
+                for payload in self._group_to_payloads(group, chat_type)]
+
+    async def _embed_images(self, run: list[dict], peer_openid: str,
+                            cdn_urls: dict[str, str]) -> list[dict]:
+        """群聊图文混排: 图写成 markdown 并进文字条目, 整段按原来的先后成一条.
+
+        富媒体消息放不了 @, 一条只能一张图, 字还总在图下面. 只有图的、本来就是一图在上纯文本
+        在下的不动; 写不进 markdown 的图(见 _md_image_of)留着单独发.
+        """
+        images = [i for i in run if i.get("file_type") == FILE_TYPE_IMAGE][:MD_IMAGE_MAX_COUNT]
+        texts = [i for i in run if i["kind"] == "text"]
+        if (not images or not any(i["plain"].strip() for i in texts)
+                or not self.bot.markdown_enabled
+                # 代码块没收尾的话后面的图会被吞进代码里
+                or any(i["md"].count("```") % 2 for i in texts)
+                or (run[0]["kind"] == "media" and len(self._run_to_payloads(run, "group")) == 1)):
+            return run
+        shown = dict(zip(map(id, images), await asyncio.gather(
+            *(self._md_image_of(i, peer_openid, cdn_urls) for i in images))))
+        return [{"kind": "text", "plain": "\n", "md": f"\n\n{shown[id(i)]}\n\n", "has_at": False,
+                 "parts": [i]} if shown.get(id(i)) else i for i in run]
+
+    async def _md_image_of(self, item: dict, peer_openid: str, cdn_urls: dict[str, str]) -> str:
+        """图片条目 -> 写进 markdown 的 ![..](..); 写不进去、或长图写进去看不清时返回空串."""
+        url, token = item["url"], item.get("token")
+        path = self.bot.media.resolve(token) if token else None
+        if path is not None:
+            blob = await asyncio.to_thread(path.read_bytes)
+        else:
+            blob = await self._fetch_bytes(cdnkeys.refresh(url))
+        done = await self.md_image(peer_openid, blob, max_ratio=MD_IMAGE_MAX_RATIO) if blob else None
+        if done is None:
+            return ""
+        shown, cdn_urls[url] = done
+        return shown
 
     async def md_image(self, group_openid: str, blob: bytes, size: tuple[int, int] | None = None,
                        max_ratio: float = 0) -> tuple[str, str] | None:
@@ -1783,38 +1839,6 @@ class Sender:
             return None
         width, height = size or (width, height)
         return f"![图片 #{width}px #{height}px]({link})", link
-
-    async def _join_image(self, first: dict, second: dict, chat_type: str, peer_openid: str,
-                          cdn_urls: dict[str, str]) -> dict | None:
-        """markdown + 图片 -> 图写进 markdown 的一条消息, 被拒时改发的图文消息备在 _image_fallback.
-        做不到、或长图写进去看不清时返回 None, 照旧拆两条."""
-        text, image = (first, second) if first.get("msg_type") == 2 else (second, first)
-        content = str((text.get("markdown") or {}).get("content") or "").strip()
-        file_type, url, _, token = image["_media"]
-        # 代码块没收尾的话图片会被吞进代码里
-        if chat_type != "group" or file_type != FILE_TYPE_IMAGE or content.count("```") % 2:
-            return None
-        path = self.bot.media.resolve(token) if token else None
-        if path is not None:
-            blob = await asyncio.to_thread(path.read_bytes)
-        else:
-            blob = await self._fetch_bytes(cdnkeys.refresh(url))
-        done = await self.md_image(peer_openid, blob, max_ratio=MD_IMAGE_MAX_RATIO) if blob else None
-        if done is None:
-            return None
-        shown, cdn_urls[url] = done
-        fallback = {"msg_type": 7, "_media": image["_media"]}
-        if text.get("_plain_fallback"):
-            fallback["content"] = text["_plain_fallback"]
-        joined = {
-            "msg_type": 2,
-            "markdown": {"content": "\n\n".join(
-                (content, shown) if text is first else (shown, content))},
-            "_image_fallback": fallback,
-        }
-        if "message_reference" in first:
-            joined["message_reference"] = first["message_reference"]
-        return joined
 
     async def _drop_slot(self, chat_type: str, peer_openid: str, slot: tuple,
                          exc: QQApiError):
@@ -1859,7 +1883,7 @@ class Sender:
         media_info = body.pop("_media", None)
         plain_fallback = body.pop("_plain_fallback", None)
         card_fallback = body.pop("_card_fallback", None)
-        image_fallback = body.pop("_image_fallback", None)
+        joined = body.pop("_parts", None) is not None
         markdown = body.get("markdown")
         if isinstance(markdown, dict) and _OWN_MD_IMAGE_RE.search(str(markdown.get("content"))):
             body["markdown"] = {**markdown, "force_verify_image_resource": True}
@@ -1936,19 +1960,20 @@ class Sender:
                 return await self._send_one(chat_type, peer_openid, fallback,
                                             prefer_mid, cdn_urls, slot=slot,
                                             wakeup=wakeup)
-            if image_fallback is not None and (
+            if joined and (
                 image_lost or exc.code in MARKDOWN_REJECT_CODES - URL_BLOCK_CODES
                 or (exc.status == 400 and exc.code not in _SESSION_CODES)
             ):
-                # 带图的 markdown 被拒 -> 同一名额改发图文消息(@ 退成文字)
-                logger.info("[%s] markdown rejected (%s %s), 改发图文",
+                logger.info("[%s] 图文合成的 markdown 被拒(%s %s), 分开发",
                             self.bot.appid, exc.code, exc.message)
-                fallback = dict(image_fallback)
-                if "message_reference" in body:
-                    fallback["message_reference"] = body["message_reference"]
-                payload["_fell_back"] = fallback
-                return await self._send_one(chat_type, peer_openid, fallback,
-                                            prefer_mid, cdn_urls, slot=slot)
+                raise _Unjoin(slot) from exc
+            if joined and exc.code in URL_BLOCK_CODES:
+                masked = _defang_urls(body["markdown"]["content"])
+                if masked == body["markdown"]["content"]:
+                    raise _Unjoin(slot) from exc
+                return await self._send_one(
+                    chat_type, peer_openid, {**payload, "markdown": {"content": masked}},
+                    prefer_mid, cdn_urls, slot=slot, retry=retry)
             if body.get("msg_type") == 2 and plain_fallback is not None and (
                 image_lost or exc.code in MARKDOWN_REJECT_CODES
                 or (exc.status == 400 and exc.code not in _SESSION_CODES)
@@ -2141,8 +2166,8 @@ def _payload_text(payload: dict) -> str:
         return _payload_text(payload["_fell_back"])
     if payload.get("msg_type") == 8:
         return cards.quote_key(payload.get("card") or {})
-    if payload.get("_image_fallback") is not None:
-        return _payload_text(payload["_image_fallback"])
+    if payload.get("_parts"):
+        return "\n".join(filter(None, map(_payload_text, payload["_parts"])))
     if payload.get("_plain_fallback") is not None:
         return str(payload["_plain_fallback"])
     if payload.get("msg_type") == 2:

@@ -20,5 +20,6 @@ plugin = Plugin(
 @plugin.hook("payload_out")
 async def to_image(ctx, payload):
     out = await ctx.bot.sender._maybe_imagify(
-        payload, min_chars=int(plugin.config.get("min_chars") or TEXT_IMAGE_MIN_CHARS))
+        payload, min_chars=int(plugin.config.get("min_chars") or TEXT_IMAGE_MIN_CHARS),
+        peer_openid=ctx.peer_openid)
     return None if out == [payload] else out
