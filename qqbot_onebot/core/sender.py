@@ -76,8 +76,9 @@ COVER_FETCH_MAX = 30 * 1024 * 1024
 # 超过的先压, 偶发的靠重试(见 IMAGE_REHOST_CODE)
 MD_IMAGE_FORMATS = {"PNG", "JPEG", "GIF"}
 MD_IMAGE_MAX = 2500 * 1000
-# 高宽比超过这个的长图在 markdown 里只剩一条细线, 单独发
-MD_IMAGE_MAX_RATIO = 3
+# 高宽比超过这个的长图整张缩小只剩一条细线, 改标成这个大小(px): 客户端居中裁切, 点开是整张
+MD_LONG_RATIO = 3
+MD_LONG_SIZE = (90, 120)
 # 一条 markdown 里最多写几张, 多的单独发
 MD_IMAGE_MAX_COUNT = 8
 # 平台语音时长上限 300 秒(2026-11-02 只上传不发送实测: 300 收, 301 起 40093013
@@ -1629,8 +1630,7 @@ class Sender:
         if at_tags:
             tags = " ".join(at_tags)
             out = [{"msg_type": 2, "markdown": {"content": tags}}, image]
-            done = peer_openid and await self.md_image(
-                peer_openid, png, max_ratio=MD_IMAGE_MAX_RATIO)
+            done = peer_openid and await self.md_image(peer_openid, png)
             if done:
                 out = [{"msg_type": 2, "markdown": {"content": f"{tags}\n\n{done[0]}"}, "_parts": out}]
         if links:
@@ -1776,7 +1776,7 @@ class Sender:
         """群聊图文混排: 图写成 markdown 并进文字条目, 整段按原来的先后成一条.
 
         富媒体消息放不了 @, 一条只能一张图, 字还总在图下面. 只有图的、本来就是一图在上纯文本
-        在下的不动; 写不进 markdown 的图(见 _md_image_of)留着单独发.
+        在下的不动; 写不进 markdown 的图(见 md_image)留着单独发.
         """
         images = [i for i in run if i.get("file_type") == FILE_TYPE_IMAGE][:MD_IMAGE_MAX_COUNT]
         texts = [i for i in run if i["kind"] == "text"]
@@ -1792,26 +1792,26 @@ class Sender:
                  "parts": [i]} if shown.get(id(i)) else i for i in run]
 
     async def _md_image_of(self, item: dict, peer_openid: str, cdn_urls: dict[str, str]) -> str:
-        """图片条目 -> 写进 markdown 的 ![..](..); 写不进去、或长图写进去看不清时返回空串."""
+        """图片条目 -> 写进 markdown 的 ![..](..); 写不进去返回空串."""
         url, token = item["url"], item.get("token")
         path = self.bot.media.resolve(token) if token else None
         if path is not None:
             blob = await asyncio.to_thread(path.read_bytes)
         else:
             blob = await self._fetch_bytes(cdnkeys.refresh(url))
-        done = await self.md_image(peer_openid, blob, max_ratio=MD_IMAGE_MAX_RATIO) if blob else None
+        done = await self.md_image(peer_openid, blob) if blob else None
         if done is None:
             return ""
         shown, cdn_urls[url] = done
         return shown
 
-    async def md_image(self, group_openid: str, blob: bytes, size: tuple[int, int] | None = None,
-                       max_ratio: float = 0) -> tuple[str, str] | None:
-        """图片 -> (能写进群聊 markdown 的 ![..](..), 直链); size: 显示的宽高, 不给按原图;
-        比例跟原图不同时客户端居中裁切, 点开仍是整张.
+    async def md_image(self, group_openid: str, blob: bytes,
+                       size: tuple[int, int] | None = None) -> tuple[str, str] | None:
+        """图片 -> (能写进群聊 markdown 的 ![..](..), 直链); size: 显示的宽高, 不给按原图(长图
+        按 MD_LONG_SIZE); 比例跟原图不同时客户端居中裁切, 点开仍是整张.
 
         传到群里取 CDN 直链, 发送时平台再转存(失败的重试与改发见 _send_one). 稍有不稳就返回 None
-        让调用方另想办法: 没有新鲜 rkey、格式没实测过、压不到能转存的大小、直链取不到、高宽比超过 max_ratio.
+        让调用方另想办法: 没有新鲜 rkey、格式没实测过、压不到能转存的大小、直链取不到.
         图片违规抛 SendError(1400).
         """
         rkey = cdnkeys.fresh().get("1407")
@@ -1819,8 +1819,6 @@ class Sender:
         if fitted is None:
             return None
         blob, width, height = fitted
-        if max_ratio and height > width * max_ratio:
-            return None
         try:
             done = await self.bot.uploader.upload_media(
                 "group", group_openid, FILE_TYPE_IMAGE, blob, need_uuid=True)
@@ -1837,6 +1835,8 @@ class Sender:
                 raise SendError(1400, f"media upload failed: {exc}") from exc
             logger.info("[%s] 图片写不进 markdown: %r", self.bot.appid, exc)
             return None
+        if size is None and height > width * MD_LONG_RATIO:
+            size = MD_LONG_SIZE
         width, height = size or (width, height)
         return f"![图片 #{width}px #{height}px]({link})", link
 
