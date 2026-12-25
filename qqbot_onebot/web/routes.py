@@ -1,6 +1,7 @@
-"""管理 REST API.
+"""管理 REST API: 管理台前端与 API Key 共用.
 
-角色: user 只读; advanced 可管理 bot/名单/映射; admin 额外管理用户与删除 bot.
+角色: user 只读; advanced 可管理 bot/名单/映射; admin 额外管理用户、API Key 与删除 bot.
+增改接口时同步 docs/api.md「管理 REST API」.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from ..core import avatars
 from ..db import insert_bot, row_to_bot
 from . import chatview
-from .auth import SESSION_COOKIE, credential_error, hash_password, require_role
+from .auth import (API_KEY_NAME_MAX, SESSION_COOKIE, credential_error, hash_password,
+                   require_role)
 
 logger = logging.getLogger("qqbot.webapi")
 
@@ -47,6 +49,24 @@ def _loose_segments(raw: str) -> list[dict]:
                 data["text"] = text
         out.append({"type": kind, "data": data})
     return out
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是对象")
+    return body
+
+
+def _int(body: dict, key: str) -> int:
+    try:
+        return int(body.get(key) or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{key} 必须是整数")
+
 
 _AUDIO_DOWNLOAD_LIMIT = 25 * 1024 * 1024
 _AUDIO_REDIRECT_LIMIT = 3
@@ -80,7 +100,14 @@ BOT_EDITABLE_FIELDS = {
     "group_list_mode": str, "markdown_enabled": int,
     "report_self_message": int,
 }
-BOT_JSON_FIELDS = {"onebot_endpoints", "superusers", "tags", "passthrough_webhooks"}
+# 数组字段 -> (元素是否合法, 应有的写法); 写坏了 bot 会起不来, 落库前先拦
+BOT_JSON_FIELDS = {
+    "onebot_endpoints": (lambda x: isinstance(x, dict) and isinstance(x.get("url"), str),
+                         '[{"url": "ws://…", "access_token": "…"}]'),
+    "superusers": (lambda x: str(x).isdecimal(), "[数字 id]"),
+    "tags": (lambda x: isinstance(x, str), "[字符串]"),
+    "passthrough_webhooks": (lambda x: isinstance(x, (str, dict)), "[网址]"),
+}
 BOT_ENUM_FIELDS = {
     "event_mode": {"webhook", "websocket"},
     "group_list_mode": {"white", "black"},
@@ -91,6 +118,13 @@ def _validate_bot_fields(body: dict, *, require_secret: bool) -> None:
     for field, valid in BOT_ENUM_FIELDS.items():
         if field in body and str(body[field]) not in valid:
             raise HTTPException(status_code=400, detail=f"{field} 取值非法")
+    for field, (valid_item, shape) in BOT_JSON_FIELDS.items():
+        if field in body and not (isinstance(body[field], list)
+                                  and all(map(valid_item, body[field]))):
+            raise HTTPException(status_code=400, detail=f"{field} 格式应为 {shape}")
+    for field, kind in BOT_EDITABLE_FIELDS.items():
+        if kind is int and field in body and not isinstance(body[field], int):
+            raise HTTPException(status_code=400, detail=f"{field} 必须是布尔或 0/1")
     if "secret" in body:
         secret = str(body["secret"])
         if (not secret or "•" in secret) and require_secret:
@@ -142,7 +176,7 @@ def build_router() -> APIRouter:
 
     @router.post("/login")
     async def login(request: Request, response: Response):
-        body = await request.json()
+        body = await _json_body(request)
         auth = request.app.state.auth
         client_ip = request.client.host if request.client else ""
         username = str(body.get("username", ""))
@@ -188,7 +222,7 @@ def build_router() -> APIRouter:
     async def change_own_password(request: Request, session: dict = require_role("user")):
         """改自己的密码(验旧密码); 保留当前会话, 其它会话下线."""
         auth = request.app.state.auth
-        body = await request.json()
+        body = await _json_body(request)
         old, new = str(body.get("old", "")), str(body.get("new", ""))
         if problem := credential_error(None, new):
             raise HTTPException(status_code=400, detail=problem)
@@ -389,7 +423,7 @@ def build_router() -> APIRouter:
     @router.post("/bots")
     async def create_bot(request: Request, session: dict = require_role("advanced")):
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", "")).strip()
         secret = str(body.get("secret", "")).strip()
         if not appid or not secret:
@@ -421,7 +455,7 @@ def build_router() -> APIRouter:
     async def update_bot(appid: str, request: Request,
                          session: dict = require_role("advanced")):
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         row = await manager.db.fetchone("SELECT * FROM bots WHERE appid=?", (appid,))
         if row is None:
             raise HTTPException(status_code=404, detail="bot 不存在")
@@ -439,10 +473,7 @@ def build_router() -> APIRouter:
         for field, caster in BOT_EDITABLE_FIELDS.items():
             if field in body:
                 sets.append(f"{field}=?")
-                value = body[field]
-                if caster is int:
-                    value = int(value) if not isinstance(value, bool) else int(value)
-                args.append(caster(value))
+                args.append(caster(body[field]))
         for field in BOT_JSON_FIELDS:
             if field in body:
                 sets.append(f"{field}=?")
@@ -542,11 +573,11 @@ def build_router() -> APIRouter:
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
-        body = await request.json()
+        body = await _json_body(request)
         # 也接受 openid: 退群残留行没有 id_map 映射, 只认虚拟号就永远清不掉
         openid = str(body.get("openid", "")).strip()
         if not openid:
-            virtual = int(body.get("group_id", 0) or 0)
+            virtual = _int(body, "group_id")
             entry = manager.idmap.lookup_virtual(virtual)
             if entry is None or entry.kind != "group" or entry.bot_appid != appid:
                 raise HTTPException(status_code=404, detail="群不存在或不属于该 bot")
@@ -646,23 +677,23 @@ def build_router() -> APIRouter:
     async def provision_config_update(request: Request,
                                       session: dict = require_role("admin")):
         cfg = request.app.state.manager.provision
-        body = await request.json()
-        if not isinstance(body, dict) or not isinstance(body.get("bs"), dict):
+        body = await _json_body(request)
+        if not isinstance(body.get("bs"), dict):
             raise HTTPException(status_code=400, detail="bs 必须是对象")
         mode = str(body.get("mode") or cfg.mode)
         if mode not in ("onebot", "botshepherd"):
             raise HTTPException(status_code=400, detail="mode 取值非法")
-        bs = {k: v for k, v in body["bs"].items()
-              if k not in ("password", "username")}  # 凭据不落盘
+        cfg.load()
+        bs = body["bs"]
         try:
             start, end = int(bs.get("port_start", 0)), int(bs.get("port_end", 0))
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="端口必须是整数")
         if not (1 <= start <= end <= 65535):
             raise HTTPException(status_code=400, detail="端口区间非法(需 1≤起≤止≤65535)")
-        bs["port_start"], bs["port_end"] = start, end
-        for key in ("dir", "web_base", "client_bind"):
-            bs[key] = str(bs.get(key, "") or "")
+        # 只收认识的字段; Key 走 bs_credential 单独存, 这里原样留着
+        bs = {**{k: str(bs.get(k) or "") for k in ("dir", "web_base", "client_bind")},
+              "api_key": cfg.api_key, "port_start": start, "port_end": end}
         if mode == "botshepherd" and not bs["dir"]:
             raise HTTPException(status_code=400, detail="BotShepherd 根目录必填")
 
@@ -693,27 +724,25 @@ def build_router() -> APIRouter:
     @router.post("/provision/bs_credential")
     async def provision_set_credential(request: Request,
                                        session: dict = require_role("admin")):
-        """设置 BotShepherd 面板密码(全局): 只存内存不落盘, 设置时真登录一次校验."""
+        """存 BotShepherd 的 API Key: 先拿它调一次接口, 通过才存; 传空串清除."""
+        from ..core.provision import ProvisionError, bs_call  # noqa: PLC0415
+        api_key = str((await _json_body(request)).get("api_key") or "").strip()
         cfg = request.app.state.manager.provision
-        body = await request.json()
-        password = str(body.get("password", ""))
-        if not password:
-            cfg.set_runtime_password("")
-            return {"ok": True, "password_source": cfg.password_source()}
-        from ..core.provision import ProvisionError, bs_session  # noqa: PLC0415
-        try:
-            username, _ = cfg.bs_credentials(password)
-            async with bs_session(cfg, password) as bs:
-                if bs is None:
-                    raise HTTPException(status_code=400, detail="读不到 BotShepherd 用户名")
-        except ProvisionError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except (aiohttp.ClientError, OSError) as exc:
-            raise HTTPException(status_code=502, detail=f"连不上 BotShepherd: {exc}")
-        cfg.set_runtime_password(password)
-        logger.info("BS 密码已由 %s 设置(仅内存)", session["username"])
-        return {"ok": True, "username": username,
-                "password_source": cfg.password_source()}
+        cfg.load()
+        if api_key:
+            if not re.fullmatch(r"[!-~]+", api_key):
+                raise HTTPException(status_code=400, detail="API Key 含有空格或非英文字符")
+            try:
+                await bs_call(cfg, "GET", "/api/status", api_key=api_key)
+            except ProvisionError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            except (aiohttp.ClientError, OSError) as exc:
+                raise HTTPException(status_code=502, detail=f"连不上 BotShepherd: {exc}")
+        cfg.bs["api_key"] = api_key
+        cfg.save()
+        logger.info("BotShepherd API Key %s by %s", "已设置" if api_key else "已清除",
+                    session["username"])
+        return {"ok": True}
 
     @router.post("/provision/retarget")
     async def provision_retarget(request: Request,
@@ -721,7 +750,7 @@ def build_router() -> APIRouter:
         """BS 模式: 按预设改 bot 已有连接的下游地址."""
         from ..core.provision import ProvisionError, retarget  # noqa: PLC0415
 
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", "")).strip()
         if not appid:
             raise HTTPException(status_code=400, detail="缺少 appid")
@@ -746,7 +775,7 @@ def build_router() -> APIRouter:
         from ..core.provision import ProvisionError, apply_profile  # noqa: PLC0415
 
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", "")).strip()
         if not appid:
             raise HTTPException(status_code=400, detail="缺少 appid")
@@ -804,7 +833,7 @@ def build_router() -> APIRouter:
         from ..core import groups  # noqa: PLC0415
         manager = request.app.state.manager
         try:
-            name = groups.normalize_name((await request.json()).get("name", ""))
+            name = groups.normalize_name((await _json_body(request)).get("name", ""))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if name in manager.config.bot_groups:
@@ -816,7 +845,7 @@ def build_router() -> APIRouter:
     async def update_group(request: Request, session: dict = require_role("admin")):
         """改名({old, new}) 或 设为默认({name, default: true})."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         config = manager.config
         if body.get("default"):
             name = str(body.get("name", ""))
@@ -876,7 +905,7 @@ def build_router() -> APIRouter:
     @router.post("/storage/cleanup")
     async def storage_cleanup(request: Request, session: dict = require_role("admin")):
         from ..core import storage  # noqa: PLC0415
-        body = await request.json()
+        body = await _json_body(request)
         target = str(body.get("target", ""))
         try:
             message = await storage.cleanup(request.app.state.manager, target)
@@ -919,9 +948,7 @@ def build_router() -> APIRouter:
     async def put_options(request: Request, session: dict = require_role("admin")):
         from ..config import OPTION_FIELDS  # noqa: PLC0415
         manager = request.app.state.manager
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail="请求体必须是对象")
+        body = await _json_body(request)
         updates: dict = {}
         for key, kind in OPTION_FIELDS.items():
             if key not in body:
@@ -973,7 +1000,7 @@ def build_router() -> APIRouter:
     async def update_plugin(name: str, request: Request,
                             session: dict = require_role("admin")):
         from ..plugin import registry  # noqa: PLC0415
-        body = await request.json()
+        body = await _json_body(request)
         config = body.get("config")
         try:
             plugin = registry.update(
@@ -1008,14 +1035,14 @@ def build_router() -> APIRouter:
     @router.post("/access")
     async def add_access(request: Request, session: dict = require_role("advanced")):
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         bot_appid = str(body.get("bot_appid", ""))
         chat_type = str(body.get("chat_type", "group"))
         list_type = str(body.get("list_type", "white"))
         if chat_type not in ("group", "private") or list_type not in ("white", "black"):
             raise HTTPException(status_code=400, detail="chat_type/list_type 非法")
         openid = str(body.get("openid", "")).strip()
-        virtual_id = int(body.get("virtual_id", 0) or 0)
+        virtual_id = _int(body, "virtual_id")
         if not openid and virtual_id:
             entry = manager.idmap.lookup_virtual(virtual_id)
             if entry is None or entry.bot_appid != bot_appid:
@@ -1038,7 +1065,7 @@ def build_router() -> APIRouter:
                             session: dict = require_role("advanced")):
         """按 (bot, 会话) 开关白名单; 群状态行只有 openid, 没有 access_list id."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         bot_appid = str(body.get("bot_appid", ""))
         chat_type = str(body.get("chat_type", "group"))
         openid = str(body.get("openid", "")).strip()
@@ -1406,13 +1433,13 @@ def build_router() -> APIRouter:
     async def chat_send(request: Request, session: dict = require_role("advanced")):
         """从管理台发消息, 走 bot.sender 完整管线."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", ""))
         chat_type = str(body.get("chat_type", "group"))
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
-        openid = _peer_openid(manager, appid, chat_type, int(body.get("peer_id") or 0))
+        openid = _peer_openid(manager, appid, chat_type, _int(body, "peer_id"))
         message = body.get("message")
         if not message:
             raise HTTPException(status_code=400, detail="消息为空")
@@ -1460,13 +1487,13 @@ def build_router() -> APIRouter:
                                session: dict = require_role("advanced")):
         """按需补拉群资料入库(否则群名只在插件调 get_group_info 时才写入)."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", ""))
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
         chat_type = str(body.get("chat_type", "group"))
-        peer_id = int(body.get("peer_id") or 0)
+        peer_id = _int(body, "peer_id")
         openid = _peer_openid(manager, appid, chat_type, peer_id)
         if chat_type != "group":
             entry = manager.idmap.lookup_virtual(peer_id)
@@ -1496,12 +1523,12 @@ def build_router() -> APIRouter:
         - 别人发的: 需 bot 是群管且对方是普通成员, 否则 40062003
         """
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", ""))
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
-        record = await manager.store.get_by_mid(int(body.get("mid") or 0))
+        record = await manager.store.get_by_mid(_int(body, "mid"))
         if record is None or record["bot_appid"] != appid:
             raise HTTPException(status_code=404, detail="消息不存在")
         if not record.get("qq_msg_id"):
@@ -1576,17 +1603,17 @@ def build_router() -> APIRouter:
                         session: dict = require_role("advanced")):
         """禁言/解禁群成员(bot 须为群管). duration 秒, 0 = 解除."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", ""))
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
         group_openid = _peer_openid(manager, appid, "group",
-                                    int(body.get("peer_id") or 0))
-        entry = manager.idmap.lookup_virtual(int(body.get("user_id") or 0))
+                                    _int(body, "peer_id"))
+        entry = manager.idmap.lookup_virtual(_int(body, "user_id"))
         if entry is None or entry.kind != "user" or entry.bot_appid != appid:
             raise HTTPException(status_code=404, detail="用户不存在")
-        duration = max(0, int(body.get("duration") or 0))
+        duration = max(0, _int(body, "duration"))
         role = await bot.group_role(group_openid)
         if role not in ("admin", "owner"):
             raise HTTPException(
@@ -1612,14 +1639,14 @@ def build_router() -> APIRouter:
                         session: dict = require_role("advanced")):
         """移出群成员: 机器人管理端与群主都要给机器人开「移除群成员」."""
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         appid = str(body.get("appid", ""))
         bot = manager.get_bot(appid)
         if bot is None:
             raise HTTPException(status_code=404, detail="bot 未运行")
         group_openid = _peer_openid(manager, appid, "group",
-                                    int(body.get("peer_id") or 0))
-        entry = manager.idmap.lookup_virtual(int(body.get("user_id") or 0))
+                                    _int(body, "peer_id"))
+        entry = manager.idmap.lookup_virtual(_int(body, "user_id"))
         if entry is None or entry.kind != "user" or entry.bot_appid != appid:
             raise HTTPException(status_code=404, detail="用户不存在")
         from ..qq.api import REMOVE_DENIED_CODES, QQApiError  # noqa: PLC0415
@@ -1777,7 +1804,7 @@ def build_router() -> APIRouter:
     @router.post("/users")
     async def create_user(request: Request, session: dict = require_role("admin")):
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         username = str(body.get("username", "")).strip()
         password = str(body.get("password", ""))
         role = str(body.get("role", "user"))
@@ -1804,7 +1831,7 @@ def build_router() -> APIRouter:
     async def update_user(username: str, request: Request,
                           session: dict = require_role("admin")):
         manager = request.app.state.manager
-        body = await request.json()
+        body = await _json_body(request)
         row = await manager.db.fetchone(
             "SELECT username FROM web_users WHERE username=?", (username,)
         )
@@ -1839,8 +1866,55 @@ def build_router() -> APIRouter:
         await manager.db.execute(
             "DELETE FROM web_users WHERE username=?", (username,)
         )
+        # key 一并删, 免得以后同名新账号把它们接过去
+        await manager.db.execute("DELETE FROM api_keys WHERE owner=?", (username,))
         request.app.state.auth.drop_user_sessions(username)
         request.app.state.auth.clear_initial_password(username)
+        return {"ok": True}
+
+    # ---------------- API Key (admin) ----------------
+
+    @router.get("/keys")
+    async def list_keys(request: Request, session: dict = require_role("admin")):
+        rows = await request.app.state.manager.db.fetchall(
+            "SELECT id, name, tail, owner, enabled, created_at, last_used_at"
+            " FROM api_keys ORDER BY id")
+        return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+
+    @router.post("/keys")
+    async def create_key(request: Request, session: dict = require_role("admin")):
+        """建 key, 权限同当前账号; 明文只在这次响应里."""
+        name = str((await _json_body(request)).get("name") or "").strip()
+        if not 1 <= len(name) <= API_KEY_NAME_MAX:
+            raise HTTPException(status_code=400,
+                                detail=f"名称需 1~{API_KEY_NAME_MAX} 个字符")
+        key_id, key = await request.app.state.auth.create_key(name, session["username"])
+        logger.info("api key %s(#%s) created by %s", name, key_id, session["username"])
+        return {"ok": True, "id": key_id, "key": key}
+
+    @router.put("/keys/{key_id}")
+    async def update_key(key_id: int, request: Request,
+                         session: dict = require_role("admin")):
+        """启停."""
+        enabled = (await _json_body(request)).get("enabled")
+        if not isinstance(enabled, bool):
+            raise HTTPException(status_code=400, detail="enabled 必须是布尔")
+        cur = await request.app.state.manager.db.execute(
+            "UPDATE api_keys SET enabled=? WHERE id=?", (int(enabled), key_id))
+        if not cur.rowcount:
+            raise HTTPException(status_code=404, detail="API Key 不存在")
+        logger.info("api key #%s -> %s by %s", key_id,
+                    "启用" if enabled else "停用", session["username"])
+        return {"ok": True}
+
+    @router.delete("/keys/{key_id}")
+    async def delete_key(key_id: int, request: Request,
+                         session: dict = require_role("admin")):
+        cur = await request.app.state.manager.db.execute(
+            "DELETE FROM api_keys WHERE id=?", (key_id,))
+        if not cur.rowcount:
+            raise HTTPException(status_code=404, detail="API Key 不存在")
+        logger.info("api key #%s deleted by %s", key_id, session["username"])
         return {"ok": True}
 
     return router

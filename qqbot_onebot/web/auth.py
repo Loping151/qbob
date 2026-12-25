@@ -1,7 +1,8 @@
-"""管理前端认证: 会话 cookie + 三级角色(admin > advanced > user).
+"""管理面认证: 会话 cookie 或 API Key + 三级角色(admin > advanced > user).
 
 密码 pbkdf2_hmac-sha256; 首次启动无用户时自动建 admin, 随机密码写入
 data/initial_admin_password.txt 并打日志.
+API Key 等同创建它的账号登录: 角色每次现查, 账号降级/删除立即跟着生效.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ logger = logging.getLogger("qqbot.auth")
 SESSION_COOKIE = "qqob_session"
 SESSION_TTL = 7 * 86400
 ROLE_LEVEL = {"user": 1, "advanced": 2, "admin": 3}
+API_KEY_PREFIX = "qqob_"
+API_KEY_NAME_MAX = 64
+API_KEY_TOUCH_SECONDS = 60    # 最近使用时间的写库间隔
 
 
 def hash_password(password: str, salt: str | None = None, iterations: int = 200_000) -> str:
@@ -74,6 +78,18 @@ def cookie_values(request: Request, name: str) -> list[str]:
         if sep and key == name and value:
             out.append(value)
     return out
+
+
+def bearer_key(request: Request) -> str:
+    """Authorization: Bearer 里的 API Key; 前缀不对的不认(可能是反代自己的令牌)."""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    token = token.strip()
+    return token if scheme.lower() == "bearer" and token.startswith(API_KEY_PREFIX) else ""
+
+
+def _key_hash(key: str) -> str:
+    # 32 字节随机数, 猜不出来, 不必像密码那样加盐慢哈希
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 class AuthManager:
@@ -203,6 +219,32 @@ class AuthManager:
                       if s["username"] == username and t != keep]:
             self._sessions.pop(token, None)
 
+    # ---- API Key ----
+
+    async def create_key(self, name: str, owner: str) -> tuple[int, str]:
+        """建一个 key, 返回 (id, 明文)."""
+        key = API_KEY_PREFIX + secrets.token_urlsafe(32)
+        cur = await self.db.execute(
+            "INSERT INTO api_keys (name, key_hash, tail, owner, created_at)"
+            " VALUES (?,?,?,?,?)",
+            (name, _key_hash(key), key[-4:], owner, int(time.time())))
+        return cur.lastrowid, key
+
+    async def key_session(self, key: str) -> dict | None:
+        """key 对应的会话(同 cookie 会话的 username/role); 无效或已停用返回 None."""
+        row = await self.db.fetchone(
+            "SELECT k.id, k.name, k.last_used_at, u.username, u.role"
+            " FROM api_keys k JOIN web_users u ON u.username = k.owner"
+            " WHERE k.key_hash=? AND k.enabled=1", (_key_hash(key),))
+        if row is None:
+            return None
+        now = int(time.time())
+        if now - row["last_used_at"] >= API_KEY_TOUCH_SECONDS:
+            await self.db.execute(
+                "UPDATE api_keys SET last_used_at=? WHERE id=?", (now, row["id"]))
+        return {"username": row["username"], "role": row["role"],
+                "api_key": row["name"]}
+
     # ---- 初始密码 ----
 
     @property
@@ -245,11 +287,16 @@ class AuthManager:
 def require_role(min_role: str):
     async def dependency(request: Request) -> dict:
         auth: AuthManager = request.app.state.auth
-        session = auth.session_of(request)
+        key = bearer_key(request)
+        session = await auth.key_session(key) if key else auth.session_of(request)
         if session is None:
-            raise HTTPException(status_code=401, detail="未登录")
+            raise HTTPException(status_code=401,
+                                detail="API Key 无效或已停用" if key else "未登录")
         if ROLE_LEVEL.get(session["role"], 0) < ROLE_LEVEL[min_role]:
             raise HTTPException(status_code=403, detail="权限不足")
+        if key and request.method != "GET":
+            logger.info("api key %s(%s): %s %s", session["api_key"],
+                        session["username"], request.method, request.url.path)
         return session
 
     return Depends(dependency)

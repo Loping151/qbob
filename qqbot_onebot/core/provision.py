@@ -2,7 +2,7 @@
 
 - onebot: 预设端点直接写成 bot 的 OneBot 端点; botshepherd: 在 BS 为每个 bot 建一条
   独立连接, 预设端点作其下游. 无 mode 的老配置按 botshepherd.
-- 凭据不落盘: BS 用户名/端口现读 global_config.json, 密码只取环境变量或进程内存.
+- 调 BS 接口用在它的「API Key」页新建的 Key(BS 1.4.0 起), 存 bs.api_key; 不经接口回显.
 - 经 PUT /api/connections/<id> 热启连接; body 只带五个配置字段, 绝不回写 status.
 """
 
@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import socket
-from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -31,6 +30,7 @@ DEFAULT_CONFIG = {
     "bs": {
         "dir": "",               # botshepherd 模式必填
         "web_base": "",          # 留空由 web_port 推出
+        "api_key": "",           # 留空则只写连接文件, 重启 BS 才生效
         "client_bind": "0.0.0.0",
         "port_start": 26070,
         "port_end": 26999,
@@ -62,7 +62,6 @@ class ProvisionConfig:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.data: dict = {}
-        self._runtime_password = ""   # 全局、仅内存, 不落盘
         self.load()
 
     def load(self) -> dict:
@@ -97,18 +96,15 @@ class ProvisionConfig:
     def masked(self) -> dict:
         """管理台用的配置 + BS 现读信息; 含预设 access_token, 接口需 advanced."""
         data = json.loads(json.dumps(self.data))
+        data["bs"].pop("api_key", None)
         if not self.bs.get("dir"):
             data["_bs_runtime"] = {"error": "未配置 BotShepherd 根目录"}
             return data
         try:
-            global_config = self.bs_global_config()
             data["_bs_runtime"] = {
-                "username": global_config.get("web_auth", {}).get("username", ""),
-                "web_port": global_config.get("web_port", 5100),
                 "web_base": self.web_base(),
                 "connections_dir": str(self.connections_dir()),
-                "password_source": self.password_source(),
-                "password_ready": self.password_source() != "none",
+                "api_key_prefix": self.api_key[:9],     # 与 BS 列表里显示的前缀一致
             }
         except Exception as exc:
             data["_bs_runtime"] = {"error": str(exc)}
@@ -117,6 +113,10 @@ class ProvisionConfig:
     @property
     def bs(self) -> dict:
         return self.data["bs"]
+
+    @property
+    def api_key(self) -> str:
+        return str(self.bs.get("api_key") or "")
 
     # ---- BS 侧的现读信息(不落盘) ----
 
@@ -140,24 +140,6 @@ class ProvisionConfig:
             return configured.rstrip("/")
         port = self.bs_global_config().get("web_port", 5100)
         return f"http://127.0.0.1:{port}"
-
-    def set_runtime_password(self, password: str) -> None:
-        """BS 密码全局一份, 仅存内存."""
-        self._runtime_password = password
-
-    def password_source(self) -> str:
-        if self._runtime_password:
-            return "session"
-        if os.environ.get("BS_WEB_PASSWORD"):
-            return "env"
-        return "none"
-
-    def bs_credentials(self, password: str = "") -> tuple[str, str]:
-        """(用户名, 密码); 密码优先级: 入参 > 进程内存 > BS_WEB_PASSWORD."""
-        username = self.bs_global_config().get("web_auth", {}).get("username", "")
-        password = (password or self._runtime_password
-                    or os.environ.get("BS_WEB_PASSWORD", ""))
-        return username, password
 
     def profile(self, name: str = "") -> dict:
         profiles = self.data.get("profiles") or []
@@ -213,42 +195,30 @@ def pick_port(config: ProvisionConfig, reserved: set[int] | None = None) -> int:
         f"{bs['port_start']}-{bs['port_end']} 区间内没有空闲端口")
 
 
-@asynccontextmanager
-async def bs_session(config: ProvisionConfig, password: str = ""):
-    """登录 BS 面板, 产出 (会话, 地址) 或 None(无凭据); 连不上抛 aiohttp/OS 错误."""
-    username, password = config.bs_credentials(password)
-    if not (username and password):
-        yield None
-        return
-    base = config.web_base()
-    jar = aiohttp.CookieJar(unsafe=True)  # 目标是 127.0.0.1
-    async with aiohttp.ClientSession(cookie_jar=jar) as session:
-        async with session.post(
-            f"{base}/login", data={"username": username, "password": password},
-            allow_redirects=False, timeout=aiohttp.ClientTimeout(total=15),
-        ) as resp:
-            if resp.status not in (301, 302, 303, 307, 308):
-                raise ProvisionError("BotShepherd 登录失败(用户名或密码错误)")
-        yield session, base
-
-
-async def push_to_bs(
-    config: ProvisionConfig, connection_id: str, connection: dict,
-    password: str = "",
-) -> bool:
-    """经 BS web API 建连接并热启; 无密码返回 False."""
-    async with bs_session(config, password) as bs:
-        if bs is None:
-            return False
-        session, base = bs
-        async with session.put(
-            f"{base}/api/connections/{connection_id}", json=connection,
+async def bs_call(config: ProvisionConfig, method: str, path: str, body: dict | None = None,
+                  *, api_key: str = "", ok: tuple[int, ...] = (200,)) -> bool:
+    """带 API Key 调 BS 接口; 没填 Key 返回 False, 连不上抛 aiohttp/OS 错误."""
+    api_key = api_key or config.api_key
+    if not api_key:
+        return False
+    async with aiohttp.ClientSession() as session:
+        async with session.request(
+            method, config.web_base() + path, json=body, allow_redirects=False,
+            headers={"Authorization": f"Bearer {api_key}"},
             timeout=aiohttp.ClientTimeout(total=20),
         ) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                raise ProvisionError(f"BS 创建连接失败: HTTP {resp.status} {body[:200]}")
-    return True
+            if resp.status in ok:
+                return True
+            if resp.status == 401:
+                raise ProvisionError("BotShepherd 不认这个 API Key: 填错、已停用或已过期, "
+                                     "或 BotShepherd 低于 1.4.0")
+            raise ProvisionError(
+                f"BotShepherd 返回 HTTP {resp.status}: {(await resp.text())[:200]}")
+
+
+async def push_to_bs(config: ProvisionConfig, connection_id: str, connection: dict) -> bool:
+    """经 BS 接口建/改连接并热启; 没填 Key 返回 False."""
+    return await bs_call(config, "PUT", f"/api/connections/{connection_id}", connection)
 
 
 def write_connection_file(config: ProvisionConfig, connection_id: str,
@@ -290,22 +260,10 @@ def owner_note(description: str) -> str:
     return text
 
 
-async def delete_from_bs(config: ProvisionConfig, connection_id: str,
-                         password: str = "") -> bool:
-    """经 BS web API 删连接(并停止); 无密码返回 False."""
-    async with bs_session(config, password) as bs:
-        if bs is None:
-            return False
-        session, base = bs
-        async with session.delete(
-            f"{base}/api/connections/{connection_id}",
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            body = await resp.text()
-            if resp.status not in (200, 204, 404):
-                raise ProvisionError(
-                    f"BS 删除连接失败: HTTP {resp.status} {body[:200]}")
-    return True
+async def delete_from_bs(config: ProvisionConfig, connection_id: str) -> bool:
+    """经 BS 接口删连接(并停止); 没填 Key 返回 False."""
+    return await bs_call(config, "DELETE", f"/api/connections/{connection_id}",
+                         ok=(200, 204, 404))
 
 
 def remove_connection_file(config: ProvisionConfig, connection_id: str) -> bool:

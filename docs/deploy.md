@@ -84,8 +84,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qqbot-onebot
 journalctl -u qqbot-onebot -f
 ```
 
-用普通用户运行，不要用 root。用 BotShepherd 模式时，面板密码可放进 `data/bs.env`（`BS_WEB_PASSWORD=...`，
-600 权限），在 unit 里加 `EnvironmentFile=-/path/to/qbob/data/bs.env`。
+用普通用户运行，不要用 root。
 
 ## 公网访问
 
@@ -161,14 +160,15 @@ requestHeaders.set.x-forwarded-proto = "https"
 
 - 新 bot 会在 BotShepherd 里得到一条独立连接（端口从端口区间里挑），预设里的地址作为它的下游。
   之后想换下游，在 bot 的「编辑」里选预设点「应用预设」。
-- 面板密码不写进任何文件：来自环境变量 `BS_WEB_PASSWORD`，或在「设置 → 后端」保存（只存内存，重启失效）。
-  没有密码时只写连接文件，需要重启 BotShepherd 才生效。
+- 在 BotShepherd 的「API Key」页新建一个 Key（1.4.0 起），填到「设置 → 后端」，建连接、改下游就能立即生效。
+  Key 存在 `data/provision.json`（600 权限）。没填时只写连接文件，需要重启 BotShepherd 才生效。
 - 老版本留下的 `provision.json` 没有 `mode` 字段时按 BotShepherd 模式处理。
 
 ## 安全
 
 - 管理台默认只监听本机。通过 `/admin/` 暴露到公网时，登录有失败锁定，走 https 时 cookie 自动带 `secure`；
   仍请使用强密码，必要时再加一层访问限制。
+- API Key 等同管理员登录，走公网时只用 https；不用的及时删掉。
 - 不要用 root 或其它高权限用户运行。
 - HTTP API 与透传默认只监听本机；改成对外监听前先想清楚谁能访问。
 

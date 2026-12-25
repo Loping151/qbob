@@ -6,7 +6,7 @@
 
 **QQ 官方机器人 → OneBot v11**，简称 qbob
 
-[![version](https://img.shields.io/badge/version-0.2.16-12B7F5)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.3.0-12B7F5)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![OneBot](https://img.shields.io/badge/OneBot-v11-black)](https://github.com/botuniverse/onebot-11)
 [![QQ Bot](https://img.shields.io/badge/QQ%20Bot-API%20v2-12B7F5)](https://bot.q.qq.com/wiki/)
@@ -138,6 +138,7 @@ journalctl -u qqbot-onebot -f
 - **透传**：官方协议框架把 API 地址指向本服务的 `/qqapi/` 即可接入，见[接口文档](docs/api.md#透传qq-官方协议)
 - **自身消息上报**：bot 自己发的消息也作为事件下发，插件可以互相触发
 - **HTTP API**：除反向 WS 外，也可用 HTTP 调用 OneBot 动作
+- **管理 API**：管理台能做的操作都能用 API Key 调用，在「设置 → API Key」新建，见[接口文档](docs/api.md#管理-rest-api)
 
 ## OneBot 支持情况
 

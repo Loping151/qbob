@@ -208,6 +208,17 @@ CREATE TABLE IF NOT EXISTS web_users (
     created_at    INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS api_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,         -- sha256; 明文只在创建时返回一次
+    tail         TEXT NOT NULL,                -- 末 4 位, 供辨认
+    owner        TEXT NOT NULL,                -- web_users.username, 权限随该账号
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

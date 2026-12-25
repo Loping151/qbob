@@ -383,16 +383,17 @@ const ROUTES = {
   options: renderOptions,
   storage: renderStorage,
   users: renderUsers,
+  keys: renderKeys,
   help: renderHelp,
 };
 const ROUTE_MIN_ROLE = { chat: "advanced", messages: "advanced",
-                         provision: "advanced", storage: "advanced", users: "admin" };
+                         provision: "advanced", storage: "advanced", users: "admin", keys: "admin" };
 
 // 顶栏的一个标签可以装几个子页: 流水类(消息/ID)一组, 配置类一组
 const TAB_GROUPS = {
   records: { tabs: [["messages", "消息"], ["idmap", "ID"]] },
   settings: { tabs: [["options", "选项"], ["plugins", "插件"], ["provision", "后端"],
-                     ["storage", "存储"], ["users", "账号"]] },
+                     ["storage", "存储"], ["users", "账号"], ["keys", "API Key"]] },
 };
 const GROUP_OF = {};
 for (const [group, { tabs }] of Object.entries(TAB_GROUPS)) {
@@ -1519,7 +1520,7 @@ function provisionRunModal(bot) {
       <label>预设
         <select name="profile" id="prov-profile"><option value="">加载中…</option></select>
       </label>
-      <div id="prov-cred" class="hint">检查 BotShepherd 密码状态…</div>
+      <div id="prov-cred" class="hint">检查 BotShepherd 接入状态…</div>
       <div id="prov-result"></div>
       <div class="modal-actions">
         <button type="button" class="btn" data-close2>取消</button>
@@ -1550,19 +1551,19 @@ function provisionRunModal(bot) {
         : '<option value="">未配置预设, 请先去「设置 → 后端」新增</option>';
       const cred = $("#prov-cred", modal);
       if (provMode === "onebot") {
-        // 直连: 号主只进 bot 备注, 可不填; 没有 BS 密码这回事
+        // 直连: 号主只进 bot 备注, 可不填; 用不到 BS 的 Key
         $("#prov-owner-req", modal).textContent = "(可选)";
         $("#prov-owner-hint", modal).textContent = "直连模式：号主写进 bot 备注";
         if (cred) cred.innerHTML = "直连模式：预设里的端点直接写成该 bot 的 OneBot 端点";
       } else if (cred) {
         $("#prov-owner-hint", modal).textContent =
           "只填号主本人(名字/QQ号), 会自动写成「号主 xxxx」进 BotShepherd 连接备注";
-        cred.innerHTML = cfg?._bs_runtime?.password_ready
-          ? '✅ BotShepherd 密码已就绪，配置后<b>立即生效</b>'
-          : '⚠️ 未设置 BotShepherd 密码：只会写入配置文件，需自行重启 BS 才生效。' +
+        cred.innerHTML = cfg?._bs_runtime?.api_key_prefix
+          ? '✅ BotShepherd API Key 已填，配置后<b>立即生效</b>'
+          : '⚠️ 没填 BotShepherd API Key：只会写入配置文件，需自行重启 BS 才生效。' +
             (isAdmin()
-              ? '密码是全局的，去 <a href="#/provision" data-close-modal>设置 → 后端</a> 设置一次即可。'
-              : '密码是全局的，请管理员在「设置 → 后端」设置一次。');
+              ? '去 <a href="#/provision" data-close-modal>设置 → 后端</a> 填一次即可。'
+              : '请管理员在「设置 → 后端」填一次。');
         cred.querySelector("[data-close-modal]")?.addEventListener("click", closeModal);
       }
     } catch (e) {
@@ -2164,30 +2165,20 @@ async function renderProvision(main) {
         <label>Web 面板地址（留空自动）
           <input id="bs-web_base" class="mono" value="${esc(bs.web_base || "")}" placeholder="留空 = 用 global_config 里的 web_port"${d}>
         </label>
+        <label>API Key
+          <input id="bs-api_key" class="mono" type="password" autocomplete="new-password"
+                 placeholder="${rt.api_key_prefix ? "已填，留空即不改" : "bs_…"}"${d}>
+        </label>
+        <p class="hint">在 BotShepherd 的「API Key」页新建（1.4.0 起），保存时会先验证。没填时只写连接文件，重启 BotShepherd 才生效。</p>
         <div class="help-note">
-          <b>凭据不落盘</b>：面板用户名与端口每次现读 BotShepherd 的
-          <code>global_config.json</code>；密码来自环境变量 <code>BS_WEB_PASSWORD</code>，
-          或在下面「保存密码」（只存内存，重启失效），不会写进任何文件。
           <div class="prov-runtime">
-            <div>当前用户名：<span class="mono">${esc(rt.username || "读取失败")}</span></div>
+            <div>API Key：${rt.api_key_prefix
+              ? `<span class="mono">${esc(rt.api_key_prefix)}…</span>` : '<span class="badge">没填</span>'}</div>
             <div>面板地址：<span class="mono">${esc(rt.web_base || "-")}</span></div>
             <div>连接目录：<span class="mono">${esc(rt.connections_dir || "-")}</span></div>
-            <div>密码：${{
-              session: '<span class="badge ok">已在本页设置（重启失效）</span>',
-              env: '<span class="badge ok">来自环境变量</span>',
-            }[rt.password_source] || '<span class="badge">未设置（只写连接文件，需重启 BS 才生效）</span>'}</div>
             ${rt.error ? `<div class="err">读取 BotShepherd 配置失败：${esc(rt.error)}</div>` : ""}
           </div>
         </div>
-        <div class="prov-cred-row">
-          <label>BotShepherd 密码（全局，仅存内存）
-            <input id="bs-pw" type="password" autocomplete="new-password"
-                   placeholder="${rt.password_ready ? "已就绪，留空即不改" : "设置后配置才能立即生效"}"${d}>
-          </label>
-          ${ro ? "" : '<button type="button" id="bs-pw-save" class="btn">保存密码</button>'}
-        </div>
-        <p class="hint">不写进任何文件，服务重启即失效；也可在 systemd 里注入
-          <code>BS_WEB_PASSWORD</code> 长期有效。保存时会真去登录 BotShepherd 校验。</p>
         <div class="form-row">
           <label>监听绑定地址
             <input id="bs-client_bind" class="mono" value="${esc(bs.client_bind || "")}" placeholder="0.0.0.0"${d}>
@@ -2219,22 +2210,6 @@ async function renderProvision(main) {
     r.addEventListener("change", () => {
       $("#bs-card").hidden = r.value !== "botshepherd";
     }));
-
-  const pwSave = $("#bs-pw-save");
-  if (pwSave) {
-    pwSave.addEventListener("click", async () => {
-      const password = $("#bs-pw").value;
-      if (!password) { toast("请输入密码", "err"); return; }
-      pwSave.disabled = true;
-      try {
-        const r = await apiTry(`${BASE}/api/provision/bs_credential`,
-                               { method: "POST", body: { password } });
-        toast(`BotShepherd 密码已生效 (${r.username || ""})`);
-        $("#bs-pw").value = "";
-        navigate();
-      } catch { /* toast 已提示 */ } finally { pwSave.disabled = false; }
-    });
-  }
 
   const list = $("#prof-list");
   $("#prof-add").addEventListener("click", () => {
@@ -2302,7 +2277,7 @@ function profTargetRowHTML(url, ro) {
   </div>`;
 }
 
-/** 读回整页表单并 PUT (整个对象一起发, 后端按掩码保留旧密码) */
+/** 读回整页表单并 PUT (整个对象一起发) */
 async function saveProvisionConfig(cfg) {
   const val = (id) => String($(`#${id}`).value || "").trim();
   const mode = document.querySelector('input[name="prov-mode"]:checked')?.value || "onebot";
@@ -2337,13 +2312,13 @@ async function saveProvisionConfig(cfg) {
     port_start: portStart,
     port_end: portEnd,
   };
-  // 凭据不落盘: 后端也会剥掉这两个字段, 这里不发送
-  delete bsBody.username;
-  delete bsBody.password;
   const body = { ...cfg, mode, bs: bsBody, profiles };
   delete body._bs_runtime;   // 只读快照, 不回写
   try {
     await apiTry(`${BASE}/api/provision/config`, { method: "PUT", body });
+    // 验证 Key 要用到上面存下的目录与地址, 所以后存
+    const apiKey = val("bs-api_key");
+    if (apiKey) await apiTry(`${BASE}/api/provision/bs_credential`, { method: "POST", body: { api_key: apiKey } });
     toast("后端配置已保存");
     navigate();
   } catch { /* toast 已提示 */ }
@@ -2637,7 +2612,7 @@ async function renderUsers(main) {
         <button id="user-add" class="btn primary">＋ 添加用户</button>
       </div>
     </div>
-    <p class="page-hint">角色：<b>只读</b> 仅查看 · <b>高级</b> 日常运营（管 bot 和群、聊天、看消息）· <b>管理员</b> 另可改全局设置、删 bot、看 secret、管账号。
+    <p class="page-hint">角色：<b>只读</b> 仅查看 · <b>高级</b> 日常运营（管 bot 和群、聊天、看消息）· <b>管理员</b> 另可改全局设置、删 bot、看 secret、管账号和 API Key。
       <a href="https://github.com/Loping151/qbob/blob/main/docs/console.md#角色与权限" target="_blank" rel="noopener">完整权限表</a></p>
     <div id="user-table"></div>`;
 
@@ -2675,7 +2650,7 @@ async function renderUsers(main) {
     box.querySelectorAll("[data-del]:not([disabled])").forEach((btn) =>
       btn.addEventListener("click", async () => {
         const name = btn.dataset.del;
-        if (!confirm(`确定删除用户 "${name}"?`)) return;
+        if (!confirm(`确定删除用户 "${name}"? 该账号创建的 API Key 会一并删除。`)) return;
         try {
           await apiTry(`${BASE}/api/users/${encodeURIComponent(name)}`, { method: "DELETE" });
           toast(`用户 ${name} 已删除`);
@@ -2734,6 +2709,93 @@ function userFormModal(user, onDone) {
       onDone();
     } catch { /* toast 已提示 */ }
   });
+}
+
+// ==================== API Key ====================
+
+async function renderKeys(main) {
+  const rows = await api(`${BASE}/api/keys`, { signal: viewSignal() });
+  main.innerHTML = `
+    <div class="page-head">
+      <h2>API Key</h2>
+      <div class="toolbar">
+        <button id="key-add" class="btn primary">＋ 新建 Key</button>
+      </div>
+    </div>
+    <p class="page-hint">脚本带上 Key 调用接口，等同创建它的账号登录，能做管理台里的全部操作。账号降级或删除后，它的 Key 跟着降级或失效；改密码不影响。
+      <a href="https://github.com/Loping151/qbob/blob/main/docs/api.md#管理-rest-api" target="_blank" rel="noopener">接口文档</a></p>
+    ${rows.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>名称</th><th>Key</th><th>所属账号</th><th>创建时间</th><th>最近使用</th><th></th></tr></thead>
+      <tbody>${rows.map((k) => `<tr>
+          <td>${esc(k.name)}${k.enabled ? "" : ' <span class="badge err">已停用</span>'}</td>
+          <td class="mono">qqob_…${esc(k.tail)}</td>
+          <td class="mono">${esc(k.owner)}</td>
+          <td>${timeCell(k.created_at)}</td>
+          <td>${k.last_used_at ? timeCell(k.last_used_at) : '<span class="muted">从未</span>'}</td>
+          <td style="white-space:nowrap">
+            <button class="btn small" data-toggle="${k.id}">${k.enabled ? "停用" : "启用"}</button>
+            <button class="btn small danger" data-del="${k.id}">删除</button>
+          </td>
+        </tr>`).join("")}</tbody>
+    </table></div>` : '<div class="empty">还没有 API Key</div>'}`;
+
+  $("#key-add").addEventListener("click", keyCreateModal);
+  const byId = (id) => rows.find((k) => k.id === Number(id));
+  main.querySelectorAll("[data-toggle]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const k = byId(btn.dataset.toggle);
+      try {
+        await apiTry(`${BASE}/api/keys/${k.id}`, { method: "PUT", body: { enabled: !k.enabled } });
+        toast(`${k.name} 已${k.enabled ? "停用" : "启用"}`);
+        navigate();
+      } catch { /* toast 已提示 */ }
+    }));
+  main.querySelectorAll("[data-del]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const k = byId(btn.dataset.del);
+      if (!confirm(`确定删除 "${k.name}"? 用它的脚本会立即失效。`)) return;
+      try {
+        await apiTry(`${BASE}/api/keys/${k.id}`, { method: "DELETE" });
+        toast(`${k.name} 已删除`);
+        navigate();
+      } catch { /* toast 已提示 */ }
+    }));
+}
+
+function keyCreateModal() {
+  const modal = openModal("新建 API Key", `
+    <form id="key-form">
+      <label>名称 *
+        <input name="name" required maxlength="64" placeholder="给谁用，如：备份脚本" autocomplete="off">
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close2>取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>`);
+  $("[data-close2]", modal).addEventListener("click", closeModal);
+  $("#key-form", modal).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submit = $("[type=submit]", modal);
+    submit.disabled = true;
+    try {
+      const { key } = await apiTry(`${BASE}/api/keys`, {
+        method: "POST", body: { name: e.target.elements.name.value.trim() } });
+      navigate();
+      keyShownModal(key);
+    } catch { submit.disabled = false; }
+  });
+}
+
+/** 明文只有这一次机会看到 */
+function keyShownModal(key) {
+  const url = new URL(`${BASE}/api/status`, location.href).href;
+  const modal = openModal("API Key 已创建", `
+    <p><b>只显示这一次</b>，请现在保存好。拿到它的人等同登录了你的账号。</p>
+    <p class="wrap">${copyCell(key)}</p>
+    <p class="hint">用法：<code class="wrap">curl -H "Authorization: Bearer ${esc(key)}" ${esc(url)}</code></p>
+    <div class="modal-actions"><button type="button" class="btn primary" data-close2>已保存</button></div>`);
+  $("[data-close2]", modal).addEventListener("click", closeModal);
 }
 
 // ==================== 帮助页 ====================

@@ -4,7 +4,7 @@
 
 1. **OneBot v11**: 反向 WebSocket(主)与 HTTP API, 给 nonebot2 等 OneBot 框架;
 2. **透传(QQ 官方协议)**: 给直接对接 QQ 官方 API 的框架;
-3. **管理 REST API**: 管理台用, 也可以脚本调用。
+3. **[管理 REST API](#管理-rest-api)**: 管理台能做的全部操作, 脚本用 API Key 调用。
 
 动作、消息段、事件的逐项支持情况见[支持矩阵](#支持矩阵)。
 
@@ -330,26 +330,129 @@ bot 编辑里填「透传回调地址」后, 每个事件以平台 webhook 同�
 
 ## 管理 REST API
 
-管理面(`admin_port`, 或公网面 `/admin/`)的 `/api/*`, cookie 会话鉴权(`POST /api/login`,
-body `{"username", "password"}`)。各接口需要的角色见[管理台 → 角色与权限](console.md#角色与权限)。
-常用接口:
+管理台的每个操作都是这里的一个接口, 用 API Key 可以全部调用。
 
-| 接口 | 说明 |
+- 地址: 管理面 `http://127.0.0.1:17810`(`admin_host:admin_port`), 或公网面加 `/admin` 前缀, 如 `https://bot.example.com/admin/api/status`。
+- 请求体与响应都是 JSON(上传、媒体除外)。失败时 HTTP 状态码为 4xx/5xx, 原因在 `{"detail": "..."}`:
+  400 参数不对, 401 没带凭据或凭据无效, 403 权限不足, 404 对象不存在, 409 冲突(重名等), 502 上游(QQ、BotShepherd)出错。
+
+### API Key
+
+管理员在管理台「设置 → API Key」新建, 请求带上头 `Authorization: Bearer <key>`:
+
+```bash
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:17810/api/status
+
+curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"appid": "1020000000", "chat_type": "group", "peer_id": 100000000000002, "message": "hi"}' \
+  http://127.0.0.1:17810/api/chat/send
+```
+
+- Key 等同创建它的账号登录, 包括管账号和管 Key。账号降级, Key 跟着降级; 账号删除, Key 一并删除; 改密码不影响 Key。
+- 明文只在创建时给一次, 库里只存哈希; 丢了就删掉重建。
+- 停用、删除立即生效。用 Key 做的写操作在日志里记一行(Key 名、账号、接口)。
+- 与 OneBot HTTP API 的 `http_api_token` 是两回事, 不通用。
+
+不用 Key 也可以 `POST /api/login` 拿会话 cookie, 有效期 7 天, 服务重启即失效。
+
+### 接口
+
+「角色」是所需的最低角色(只读 < 高级 < 管理员), 管理员创建的 Key 都够用。带 `limit` / `offset` 的列表接口返回 `{"items", "total"}`。
+`appid` 是 bot 的 AppID, 各种 `*_id` 是 [15 位 id](#id)。
+
+**账号与 Key**
+
+| 接口 | 角色 | 说明 |
+|---|---|---|
+| `POST /api/login` | - | `{"username", "password"}`, 种会话 cookie |
+| `POST /api/logout` | - | 注销当前会话 cookie(对 Key 无作用) |
+| `GET /api/me` | 只读 | 当前账号与角色 |
+| `POST /api/me/password` | 只读 | 改自己的密码: `{"old", "new"}` |
+| `GET /api/users` | 管理员 | 账号列表 |
+| `POST /api/users` | 管理员 | `{"username", "password", "role"}`, `role` 为 `user` / `advanced` / `admin` |
+| `PUT /api/users/{username}` | 管理员 | 改 `password` / `role`, 给哪个改哪个; 该账号的登录会话全部下线 |
+| `DELETE /api/users/{username}` | 管理员 | 删账号与它的 Key; 不能删自己 |
+| `GET /api/keys` | 管理员 | Key 列表(不含明文) |
+| `POST /api/keys` | 管理员 | `{"name"}`; 返回 `{"id", "key"}`, 归当前账号 |
+| `PUT /api/keys/{key_id}` | 管理员 | `{"enabled": true/false}` 启停 |
+| `DELETE /api/keys/{key_id}` | 管理员 | 删 Key |
+
+**Bot**
+
+| 接口 | 角色 | 说明 |
+|---|---|---|
+| `GET /api/bots` | 只读 | 配置列表; 可选 `q` 搜索、`grp`、`tag`。不传 `limit` 时直接返回数组。非管理员看不到 `secret` |
+| `POST /api/bots` | 高级 | 新建, `appid` 与 `secret` 必填, 其余见下 |
+| `PUT /api/bots/{appid}` | 高级 | 改配置, 只传要改的字段; 保存后自动重载 |
+| `DELETE /api/bots/{appid}` | 管理员 | 删 bot 与它的全部数据; `?drop_backend=1` 时连 BotShepherd 里的连接一起删 |
+| `POST /api/bots/{appid}/reload` | 高级 | 重载 |
+| `POST /api/bots/{appid}/sync_identity` | 高级 | 重新拉取名字、头像、QQ 号 |
+| `GET /api/bots/{appid}/groups` | 只读 | 群状态, `limit` / `offset` |
+| `POST /api/bots/{appid}/refresh_group_state` | 高级 | 重新查询一个群的状态: `{"group_id"}` 或 `{"openid"}` |
+| `POST /api/qrconnect/start` | 高级 | 发起扫码接入, 返回 `task_id`、`connect_url`、二维码 SVG |
+| `GET /api/qrconnect/poll/{task_id}` | 高级 | 轮询扫码结果, `status` 为 `pending` / `expired` / `exists` / `ready`; `ready` 时带 `appid` 与 `secret`, 再调 `POST /api/bots` 建 |
+| `GET /api/groups` | 只读 | bot 分组 |
+| `POST /api/groups` | 高级 | 新建: `{"name"}` |
+| `PUT /api/groups` | 管理员 | 改名 `{"old", "new"}`; 设为默认 `{"name", "default": true}` |
+| `DELETE /api/groups/{name}` | 管理员 | 删分组, 里面的 bot 挪进默认分组 |
+
+bot 的可写字段:
+
+| 字段 | 值 |
 |---|---|
-| `GET /api/me`, `POST /api/me/password` | 当前账号; 改自己的密码 |
-| `GET /api/status` | 运行状态(含更新检查结果) |
-| `GET/POST /api/bots`, `PUT/DELETE /api/bots/{appid}` | bot 增删改查 |
-| `POST /api/bots/{appid}/reload` | 重载单个 bot |
-| `POST /api/qrconnect/start`, `GET /api/qrconnect/poll/{task_id}` | 扫码接入 |
-| `GET/PUT /api/provision/config`, `POST /api/provision/run`, `POST /api/provision/retarget` | 后端预设、一键接入、BotShepherd 模式下按预设改下游 |
-| `GET/POST/PUT /api/groups`, `DELETE /api/groups/{name}` | bot 分组 |
-| `GET/POST /api/access`, `DELETE /api/access/{id}` | 黑白名单 |
-| `GET /api/idmap` | id 映射查询 |
-| `GET /api/messages`, `GET /api/messages/{mid}` | 消息记录与详情 |
-| `GET /api/stats` | 统计 |
-| `POST /api/chat/send` 等 `/api/chat/*` | 聊天 |
-| `GET /api/storage`, `POST /api/storage/cleanup` | 存储占用与清理 |
-| `POST /api/update/check`, `POST /api/update/pull` | 检查更新 / 拉取更新 |
-| `GET/PUT /api/options` | 全局选项 |
-| `GET /api/plugins`, `PUT /api/plugins/{name}`, `POST /api/plugins/reload` | 插件开关/配置/重新加载 |
-| `GET/POST/PUT/DELETE /api/users…` | 管理台账号 |
+| `name`, `notes`, `grp`, `secret` | 字符串; 改 bot 时 `secret` 留空即不改 |
+| `enabled`, `markdown_enabled`, `report_self_message` | 布尔 |
+| `event_mode` | `websocket` / `webhook` |
+| `group_list_mode` | `white`(启用的群才响应) / `black`(默认响应) |
+| `onebot_endpoints` | `[{"url": "ws://...", "access_token": "..."}]` |
+| `superusers` | 15 位 id 的数组 |
+| `tags`, `passthrough_webhooks` | 字符串数组 |
+
+**名单、ID 与消息**
+
+| 接口 | 角色 | 说明 |
+|---|---|---|
+| `GET /api/access` | 只读 | 黑白名单; 可选 `bot_appid`、`q`、`limit`、`offset` |
+| `POST /api/access` | 高级 | 加一条: `bot_appid`, `chat_type`(`group` / `private`), `list_type`(`white` / `black`), `virtual_id` 或 `openid`, 可选 `note` |
+| `POST /api/access/toggle` | 高级 | 启停一个会话: `{"bot_appid", "chat_type", "openid", "enable"}` |
+| `DELETE /api/access/{entry_id}` | 高级 | 删一条 |
+| `GET /api/idmap` | 只读 | 15 位 id 与 openid 对照; 可选 `q`、`kind`(`user` / `group` / `bot`)、`limit`、`offset` |
+| `GET /api/messages` | 高级 | 消息记录(摘要); 可选 `appid`、`chat_type`、`q`、`limit`、`offset` |
+| `GET /api/messages/{mid}` | 高级 | 单条详情; `mid` 即 OneBot 的 `message_id` |
+| `GET /api/stats` | 只读 | 统计; 可选 `days`(1~90, 默认 7)、`appid` |
+
+**聊天**
+
+| 接口 | 角色 | 说明 |
+|---|---|---|
+| `GET /api/chat/peers` | 高级 | 会话列表: `appid`, 可选 `q`、`limit`、`offset` |
+| `GET /api/chat/messages` | 高级 | 会话里的消息: `appid`, `chat_type`, `peer_id`; `before` / `after` 传 `mid` 翻页或取增量 |
+| `GET /api/chat/forward` | 高级 | 展开收到的聊天记录: `appid`, `id` |
+| `POST /api/chat/send` | 高级 | 发消息: `{"appid", "chat_type", "peer_id", "message"}`, `message` 同 OneBot(字符串或消息段数组); 返回 `message_id` |
+| `POST /api/chat/upload` | 高级 | multipart 上传, 字段 `file`, 最大 200MB; 返回的 `url` 填进消息段的 `file`, 按媒体保留时长过期 |
+| `POST /api/chat/recall` | 高级 | 撤回: `{"appid", "mid"}` |
+| `POST /api/chat/mute` | 高级 | 禁言: `{"appid", "peer_id", "user_id", "duration"}`, 秒, 0 为解除 |
+| `POST /api/chat/kick` | 高级 | 移出群成员: `{"appid", "peer_id", "user_id"}` |
+| `POST /api/chat/refresh_peer` | 高级 | 重新拉取群名与人数: `{"appid", "chat_type", "peer_id"}` |
+| `GET /api/chat/audio` | 高级 | 把语音转成 mp3: `url` |
+| `GET /api/media/{token}` | 高级 | 取本地媒体文件 |
+
+**设置与运行**
+
+| 接口 | 角色 | 说明 |
+|---|---|---|
+| `GET /api/status` | 只读 | 运行状态与版本; 可选 `appids`(逗号分隔)、`with_groups=1` |
+| `GET /api/options` | 只读 | 全局选项 |
+| `PUT /api/options` | 管理员 | 改选项, 只传要改的字段, 即时生效 |
+| `GET /api/plugins` | 只读 | 插件列表与配置项 |
+| `PUT /api/plugins/{name}` | 管理员 | `{"enabled", "config"}`, 都可选 |
+| `POST /api/plugins/reload` | 管理员 | 重新加载插件 |
+| `GET /api/provision/config` | 高级 | 后端预设 |
+| `PUT /api/provision/config` | 管理员 | 整份覆盖: `{"mode", "bs", "profiles"}`, 先取再改 |
+| `POST /api/provision/bs_credential` | 管理员 | 填 BotShepherd 的 API Key: `{"api_key"}`, 验证通过才存, 空串为清除 |
+| `POST /api/provision/run` | 高级 | 按预设给还没有后端的 bot 配后端: `{"appid"}`, 可选 `profile`、`description`、`grp` |
+| `POST /api/provision/retarget` | 高级 | BotShepherd 模式下按预设改下游: `{"appid", "profile"}` |
+| `GET /api/storage` | 高级 | 存储占用 |
+| `POST /api/storage/cleanup` | 管理员 | `{"target"}`: `expired` / `logs` / `unparsed` / `vacuum` |
+| `POST /api/update/check` | 管理员 | 检查更新 |
+| `POST /api/update/pull` | 管理员 | 拉取更新, 重启后生效 |
