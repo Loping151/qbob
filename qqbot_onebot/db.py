@@ -434,10 +434,10 @@ class Database:
         await self._delete_chunked(
             "DELETE FROM forward_pages WHERE token IN ("
             " SELECT token FROM forward_pages WHERE ts < ? LIMIT ?)", (cutoff,))
-        # 总量兜底, 防止 TTL 内异常爆量
+        # 总量兜底, 只防异常爆量: 实测每天约 13 万条, 7 天约 90 万
         await self._delete_chunked(
             "DELETE FROM messages WHERE mid IN (SELECT mid FROM ("
-            "  SELECT mid FROM messages ORDER BY ts DESC LIMIT -1 OFFSET 500000"
+            "  SELECT mid FROM messages ORDER BY ts DESC LIMIT -1 OFFSET 1500000"
             ") LIMIT ?)", ())
         # 过期 file_info 平台已失效
         await self.execute("DELETE FROM media_cache WHERE expires_at < ?", (now,))
