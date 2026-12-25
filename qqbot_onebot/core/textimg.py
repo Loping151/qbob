@@ -3,9 +3,9 @@
 超过 TEXT_IMAGE_MIN_CHARS 的文本由 sender 渲染成图: 样式仿 github-markdown(htmlrender 的 md_to_pic),
 宽 500 起、2x, 字多时加宽到 800 内, 超高截断; 链接点不了, 由 sender 摘前几个放进 content.
 
-- md_to_html: web/static/chat.js renderMarkdown 的移植, 现只给转发网页用.
-- 转图另有一套解析(_parse, 比 md_to_html 多认嵌套列表、条目内代码块、粗斜体嵌套等), 两边
-  不共用; 排版后直接画, 不起浏览器(无头 chrome 在 NVIDIA 机器上锁死过驱动).
+- md_to_html: 转发网页用, 与 web/static/chat.js 的 renderMarkdown 同一套规则.
+- 转图另有一套解析(_parse, 比 md_to_html 多认粗斜体嵌套等), 列表的划分(_split_list)两边共用;
+  排版后直接画, 不起浏览器(无头 chrome 在 NVIDIA 机器上锁死过驱动).
 - 字体: 中日韩按全文挑地区字形(简/繁/日/韩, Noto CJK 同一个 ttc 的不同序号), 缺字依次查
   回退链、再按文字区段问 fontconfig, 彩色 emoji 另贴图; 阿拉伯/希伯来/天城文/泰文等有 raqm
   时整形并按双向算法排序. 查找顺序见 _find_fonts; 环境变量 QBOB_TEXTIMG_FONT / _BOLD /
@@ -124,23 +124,113 @@ def has_math(text: str) -> bool:
                for m in _MATH_INLINE.finditer(text))
 
 
-# ---------------- markdown -> HTML(chat.js renderMarkdown 的移植, 转发网页用) ----------------
+# ---------------- 块级语法(转发网页与转图共用) ----------------
+
+_BLOCK_START = re.compile(r"^\s{0,3}(?:```|#{1,6}\s|[-*+]\s|\d+\.\s|>|\|)")
+_HR = re.compile(r"^\s{0,3}([-*_])\s*(?:\1\s*){2,}$")
+_TABLE_SPLIT = re.compile(r"^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$")
+_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
+_LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d{1,9}\.)\s+(.*)$")
+_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_QUOTE = re.compile(r"^\s{0,3}>")
+
+_MAX_DEPTH = 8                      # 引用/列表嵌套层数上限, 再深的按纯文本
+
+
+def _indent(text: str) -> int:
+    text = text.expandtabs(4)
+    return len(text) - len(text.lstrip())
+
+
+def _dedent(line: str, cols: int) -> str:
+    line = line.expandtabs(4)
+    return line[min(cols, len(line) - len(line.lstrip(" "))):]
+
+
+def _split_list(lines: list[str], i: int) -> tuple[bool, int, list[list[str]], int]:
+    """从第 i 行(须是列表项)起划出一个列表: (是否有序, 起始编号, 每条的正文行, 列表后的行号).
+    正文行由调用方当块结构再解析一遍, 嵌套就是这么来的.
+
+    缩进到条目正文位置(至少比记号多 2 列)的行都归这一条, 含代码块和空行后的段落;
+    紧跟在文字后、没缩进也不是别的块开头的行是懒续行, 也归这一条.
+    编号接不上(跳号, 或「第二组:」后又从 1 数起)就到此为止, 由下一个列表接着: 显示的总是
+    原文的编号. 中间隔着的懒续行还给正文."""
+    first = _LIST_ITEM.match(lines[i])
+    base = _indent(first.group(1))
+    ordered = first.group(2).endswith(".")
+    start = int(first.group(2)[:-1]) if ordered else 1
+    inner = base + 2
+    items: list[list[str]] = []
+    col = 0                             # 当前条目的正文起始列
+    gap: tuple[int, int] | None = None  # 当前条目后的空行/懒续行起点: (行号, 正文行数)
+    n = len(lines)
+    fenced = False
+
+    def same_kind(m: re.Match) -> bool:
+        return m.group(2).endswith(".") == ordered
+
+    while i < n:
+        line = lines[i]
+        if fenced:                          # 条目里的代码块: 到闭合前都归它
+            items[-1].append(_dedent(line, col))
+            fenced = not line.strip().startswith("```")
+            i += 1
+            continue
+        ind = _indent(line)
+        m = _LIST_ITEM.match(line)
+        if m and ind < inner and not _HR.match(line):
+            if ind < base or not same_kind(m):
+                break                       # 回到外层, 或换了列表类型
+            if ordered and int(m.group(2)[:-1]) != start + len(items):
+                if gap:
+                    i, keep = gap
+                    del items[-1][keep:]
+                break
+            gap = None
+            col = len(line[:m.start(3)].expandtabs(4))
+            items.append([m.group(3)])
+            fenced = m.group(3).startswith("```")
+            i += 1
+            continue
+        if not line.strip():
+            gap = gap or (i, len(items[-1]))
+            j = i
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n:
+                nxt = _LIST_ITEM.match(lines[j])
+                if _indent(lines[j]) >= inner:
+                    items[-1].extend([""] * (j - i))
+                    i = j
+                    continue
+                if nxt and _indent(lines[j]) >= base and same_kind(nxt) \
+                        and not _HR.match(lines[j]):
+                    i = j                   # 空行隔开的下一条, 还是这个列表
+                    continue
+            break
+        body = items[-1]
+        if ind >= inner:
+            body.append(_dedent(line, col))
+            gap = None
+            fenced = line.strip().startswith("```")
+            i += 1
+            continue
+        if body[-1].strip() and not _BLOCK_START.match(line) and not _HR.match(line):
+            gap = gap or (i, len(body))
+            body.append(line.strip())       # 懒续行
+            i += 1
+            continue
+        break
+    return ordered, start, items, i
+
+
+# ---------------- markdown -> HTML(转发网页用, 与 chat.js renderMarkdown 同一套规则) ----------------
 
 _ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
 
 
 def _esc(text: str) -> str:
     return "".join(_ESC_MAP.get(ch, ch) for ch in text)
-
-
-_BLOCK_START = re.compile(r"^\s{0,3}(?:```|#{1,6}\s|[-*+]\s|\d+\.\s|>|\|)")
-_HR = re.compile(r"^\s{0,3}([-*_])\s*(?:\1\s*){2,}$")
-_TABLE_SPLIT = re.compile(r"^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$")
-_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
-_OL_ITEM = re.compile(r"^\s*(\d+)\.\s+(.*)$")
-_UL_ITEM = re.compile(r"^\s*([-*+])\s+(.*)$")
-_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
-_QUOTE = re.compile(r"^\s{0,3}>")
 
 
 def _emphasis(escaped: str) -> str:
@@ -183,7 +273,25 @@ def _inline(raw: str) -> str:
 
 def md_to_html(source: str) -> str:
     """极简 markdown -> HTML: 标题/列表/引用/代码块/表格/分割线/段落."""
-    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "".join(_html_blocks(source.replace("\r\n", "\n").replace("\r", "\n").split("\n")))
+
+
+def _html_para(lines: list[str]) -> str:
+    return "<p>" + "<br>".join(_inline(line) for line in lines) + "</p>"
+
+
+def _html_item(blocks: list[str]) -> str:
+    """列表条目: 开头那段文字不套 <p>, 免得条目间撑出段距."""
+    if blocks and blocks[0].startswith("<p>"):
+        blocks = [blocks[0][len("<p>"):-len("</p>")], *blocks[1:]]
+    return f"<li>{''.join(blocks)}</li>"
+
+
+def _html_blocks(lines: list[str], depth: int = 0) -> list[str]:
+    """逐块的 HTML. depth 是引用/列表的嵌套层数."""
+    if depth > _MAX_DEPTH:
+        para = [line for line in lines if line.strip()]
+        return [_html_para(para)] if para else []
     out: list[str] = []
     i = 0
     while i < len(lines):
@@ -215,7 +323,7 @@ def md_to_html(source: str) -> str:
             while i < len(lines) and _QUOTE.match(lines[i]):
                 quoted.append(re.sub(r"^\s{0,3}>\s?", "", lines[i]))
                 i += 1
-            out.append(f"<blockquote>{md_to_html(chr(10).join(quoted))}</blockquote>")
+            out.append(f"<blockquote>{''.join(_html_blocks(quoted, depth + 1))}</blockquote>")
             continue
         if _TABLE_ROW.match(line) and i + 1 < len(lines) \
                 and _TABLE_SPLIT.match(lines[i + 1] or ""):
@@ -234,19 +342,11 @@ def md_to_html(source: str) -> str:
             out.append(f"<table><thead><tr>{head_html}</tr></thead>"
                        f"<tbody>{body_html}</tbody></table>")
             continue
-        ordered = _OL_ITEM.match(line)
-        item_re = _OL_ITEM if ordered else _UL_ITEM
-        if item_re.match(line):
-            items: list[str] = []
-            while i < len(lines):
-                m = item_re.match(lines[i])
-                if not m:
-                    break
-                items.append(f"<li>{_inline(m.group(2))}</li>")
-                i += 1
-            # 编号从原文的数字起: 中间隔了正文的列表会断成几段
-            head, tag = (f'ol start="{int(ordered.group(1))}"', "ol") if ordered else ("ul", "ul")
-            out.append(f"<{head}>{''.join(items)}</{tag}>")
+        if _LIST_ITEM.match(line):
+            ordered, start, items, i = _split_list(lines, i)
+            head, tag = (f'<ol start="{start}">', "ol") if ordered else ("<ul>", "ul")
+            body_html = "".join(_html_item(_html_blocks(item, depth + 1)) for item in items)
+            out.append(f"{head}{body_html}</{tag}>")
             continue
         # 段落: 单换行也断行(插件按纯文本习惯)
         para: list[str] = []
@@ -256,8 +356,8 @@ def md_to_html(source: str) -> str:
         if not para:
             para.append(lines[i])
             i += 1
-        out.append("<p>" + "<br>".join(_inline(p) for p in para) + "</p>")
-    return "".join(out)
+        out.append(_html_para(para))
+    return out
 
 
 # ---------------- 转图: 样式(设备像素 = CSS 像素 x _SCALE, 数值抄 github-markdown-light) ----------------
@@ -1333,12 +1433,7 @@ def _visual(line: list, rtl: bool) -> tuple[list, list]:
 
 # ---------------- 块: 解析 ----------------
 
-_LIST_ITEM = re.compile(r"^(\s*)([-*+]|\d{1,9}\.)\s+(.*)$")
 _FENCE_RE = re.compile(r"^(\s*)```")
-
-
-def _indent(text: str) -> int:
-    return len(text.expandtabs(4)) - len(text.expandtabs(4).lstrip())
 
 
 def _cells(row: str) -> list[str]:
@@ -1360,9 +1455,6 @@ def _code_items(line: str, region: str) -> list:
                 if pad > 0:
                     it.pl, it.pr = pad / 2, pad - pad / 2
     return items
-
-
-_MAX_DEPTH = 8                      # 引用/列表嵌套层数上限, 再深的按纯文本
 
 
 def _parse(lines: list[str], color: tuple, region: str, depth: int = 0, level: int = 0) -> list:
@@ -1429,8 +1521,9 @@ def _parse(lines: list[str], color: tuple, region: str, depth: int = 0, level: i
             out.append(("table", aligns, [_text([c], head_st) for c in head], rows))
             continue
         if _LIST_ITEM.match(line):
-            block, i = _parse_list(lines, i, color, region, depth, level)
-            out.append(block)
+            ordered, start, items, i = _split_list(lines, i)
+            kids = [_parse(body, color, region, depth + 1, level + 1) for body in items]
+            out.append(("list", ordered, start, level, kids, color, region))
             continue
         # 段落: 单换行也断行(插件按纯文本习惯)
         para: list[str] = []
@@ -1443,73 +1536,6 @@ def _parse(lines: list[str], color: tuple, region: str, depth: int = 0, level: i
             i += 1
         out.append(("p", _text(para, base)))
     return out
-
-
-def _dedent(line: str, cols: int) -> str:
-    line = line.expandtabs(4)
-    return line[min(cols, len(line) - len(line.lstrip(" "))):]
-
-
-def _parse_list(lines: list[str], i: int, color: tuple, region: str, depth: int,
-                level: int) -> tuple:
-    """缩进到条目正文位置(至少比记号多 2 列)的行都归这一条, 含代码块和空行后的段落;
-    紧跟在文字后、没缩进也不是别的块开头的行是懒续行, 也归这一条."""
-    first = _LIST_ITEM.match(lines[i])
-    base = _indent(first.group(1))
-    ordered = first.group(2).endswith(".")
-    start = int(first.group(2)[:-1]) if ordered else 1
-    inner = base + 2
-    items: list[tuple[list[str], int]] = []     # (正文行, 正文起始列)
-    n = len(lines)
-    fenced = False
-
-    def same_kind(m: re.Match) -> bool:
-        return m.group(2).endswith(".") == ordered
-
-    while i < n:
-        line = lines[i]
-        if fenced:                          # 条目里的代码块: 到闭合前都归它
-            items[-1][0].append(_dedent(line, items[-1][1]))
-            fenced = not line.strip().startswith("```")
-            i += 1
-            continue
-        ind = _indent(line)
-        m = _LIST_ITEM.match(line)
-        if m and ind < inner and not _HR.match(line):
-            if ind < base or not same_kind(m):
-                break                       # 回到外层, 或换了列表类型
-            col = len(line.expandtabs(4)) - len(m.group(3).expandtabs(4))
-            items.append(([m.group(3)], col))
-            i += 1
-            continue
-        if not line.strip():
-            j = i
-            while j < n and not lines[j].strip():
-                j += 1
-            if j < n:
-                nxt = _LIST_ITEM.match(lines[j])
-                if _indent(lines[j]) >= inner:
-                    items[-1][0].extend([""] * (j - i))
-                    i = j
-                    continue
-                if nxt and _indent(lines[j]) >= base and same_kind(nxt) \
-                        and not _HR.match(lines[j]):
-                    i = j                   # 空行隔开的下一条, 还是这个列表
-                    continue
-            break
-        body = items[-1][0]
-        if ind >= inner:
-            body.append(_dedent(line, items[-1][1]))
-            fenced = line.strip().startswith("```")
-            i += 1
-            continue
-        if body[-1].strip() and not _BLOCK_START.match(line) and not _HR.match(line):
-            body.append(line.strip())       # 懒续行
-            i += 1
-            continue
-        break
-    kids = [_parse(body, color, region, depth + 1, level + 1) for body, _ in items]
-    return ("list", ordered, start, level, kids, color, region), i
 
 
 # ---------------- 块: 排版成显示列表 ----------------

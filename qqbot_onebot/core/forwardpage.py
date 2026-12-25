@@ -141,6 +141,7 @@ font-weight:600;line-height:1.35}
 .md h1{font-size:1.18em}
 .md h2{font-size:1.08em}
 .md ul,.md ol{padding-left:1.35em}
+.md li>ul,.md li>ol{margin:0}
 .md blockquote{padding-left:.8em;border-left:3px solid var(--line);color:var(--mute)}
 .md code{padding:.1em .35em;border-radius:4px;background:var(--tile);font-size:.9em;
 font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}

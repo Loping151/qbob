@@ -994,6 +994,7 @@ a.seg-card:hover, .seg-fwd:not(.gone):hover { border-color: var(--accent); }
 .md-h { margin: 8px 0 4px; font-size: 14.5px; font-weight: 600; line-height: 1.4; }
 .md-list { margin: 4px 0 6px; padding-left: 20px; }
 .md-list li { margin: 2px 0; }
+.md-list .md-list { margin: 0; }
 .md-quote {
   margin: 5px 0; padding: 2px 0 2px 9px;
   border-left: 3px solid var(--border); color: var(--muted);

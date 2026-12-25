@@ -984,6 +984,8 @@ function typesetMath(root) {
 const MD_BLOCK_START = /^\s{0,3}(?:```|#{1,6}\s|[-*+]\s|\d+\.\s|>|\|)/;
 const MD_HR = /^\s{0,3}([-*_])\s*(?:\1\s*){2,}$/;
 const MD_TABLE_SPLIT = /^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/;
+const MD_LIST_ITEM = /^(\s*)([-*+]|\d{1,9}\.)\s+(.*)$/;
+const MD_MAX_DEPTH = 8;                  // 引用/列表嵌套层数上限, 再深的按纯文本
 
 function mdUrlOk(url) {
   return /^https?:\/\//i.test(url);      // 只放行 http(s), 挡掉 javascript:
@@ -1032,9 +1034,115 @@ function mdInline(raw) {
   return mdEmphasis(esc(s)).replace(/\u0000(\d+)\u0000/g, (_, n) => slots[Number(n)]);
 }
 
+/** 制表符按 4 列展开 */
+function mdTabs(s) {
+  let col = 0;
+  return s.replace(/\t|[^\t]+/g, (part) => {
+    const text = part === "\t" ? " ".repeat(4 - (col % 4)) : part;
+    col += text.length;
+    return text;
+  });
+}
+
+function mdIndent(line) {
+  const s = mdTabs(line);
+  return s.length - s.trimStart().length;
+}
+
+function mdDedent(line, cols) {
+  const s = mdTabs(line);
+  return s.slice(Math.min(cols, /^ */.exec(s)[0].length));
+}
+
+/** 从第 i 行(须是列表项)起划出一个列表; items 是每条的正文行, 由调用方当块结构再解析.
+    规则见 textimg.py 的 _split_list, 改一处两边都要改(这边多一条: 独立公式不算懒续行) */
+function mdSplitList(lines, i) {
+  const first = MD_LIST_ITEM.exec(lines[i]);
+  const base = mdIndent(first[1]);
+  const ordered = first[2].endsWith(".");
+  const start = ordered ? parseInt(first[2], 10) : 1;
+  const inner = base + 2;
+  const items = [];
+  let col = 0;                                        // 当前条目的正文起始列
+  let gap = null;                                     // 空行/懒续行起点: [行号, 正文行数]
+  let fenced = false;
+  const sameKind = (m) => m[2].endsWith(".") === ordered;
+  while (i < lines.length) {
+    const line = lines[i];
+    const body = items[items.length - 1];
+    if (fenced) {                                     // 条目里的代码块: 到闭合前都归它
+      body.push(mdDedent(line, col));
+      fenced = !/^\s*```/.test(line);
+      i++;
+      continue;
+    }
+    const ind = mdIndent(line);
+    const m = MD_LIST_ITEM.exec(line);
+    if (m && ind < inner && !MD_HR.test(line)) {
+      if (ind < base || !sameKind(m)) break;          // 回到外层, 或换了列表类型
+      if (ordered && parseInt(m[2], 10) !== start + items.length) {
+        if (gap) [i, body.length] = gap;              // 编号接不上: 到此为止, 懒续行还给正文
+        break;
+      }
+      gap = null;
+      col = mdTabs(line.slice(0, line.length - m[3].length)).length;
+      items.push([m[3]]);
+      fenced = m[3].startsWith("```");
+      i++;
+      continue;
+    }
+    if (!line.trim()) {
+      gap = gap || [i, body.length];
+      let j = i;
+      while (j < lines.length && !lines[j].trim()) j++;
+      if (j === lines.length) break;
+      const next = MD_LIST_ITEM.exec(lines[j]);
+      if (mdIndent(lines[j]) >= inner) {
+        while (i < j) { body.push(""); i++; }
+        continue;
+      }
+      if (next && mdIndent(lines[j]) >= base && sameKind(next) && !MD_HR.test(lines[j])) {
+        i = j;                                        // 空行隔开的下一条, 还是这个列表
+        continue;
+      }
+      break;
+    }
+    if (ind >= inner) {
+      body.push(mdDedent(line, col));
+      gap = null;
+      fenced = /^\s*```/.test(line);
+      i++;
+      continue;
+    }
+    if (body[body.length - 1].trim() && !MD_BLOCK_START.test(line) && !MD_HR.test(line)
+        && !MATH_OPEN.test(line)) {
+      gap = gap || [i, body.length];
+      body.push(line.trim());                         // 懒续行
+      i++;
+      continue;
+    }
+    break;
+  }
+  return { ordered, start, items, next: i };
+}
+
+/** 列表条目: 开头那段文字不套 <p>, 免得条目间撑出段距 */
+function mdItem(blocks) {
+  const [head = "", ...rest] = blocks;
+  return `<li>${head.replace(/^<p class="md-p">([\s\S]*)<\/p>$/, "$1")}${rest.join("")}</li>`;
+}
+
 /** 极简 markdown -> HTML. 支持标题/列表/引用/代码块/表格/分割线/段落 */
 function renderMarkdown(src) {
-  const lines = String(src).replace(/\r\n?/g, "\n").split("\n");
+  return mdBlocks(String(src).replace(/\r\n?/g, "\n").split("\n")).join("");
+}
+
+/** 逐块的 HTML. depth 是引用/列表的嵌套层数 */
+function mdBlocks(lines, depth = 0) {
+  if (depth > MD_MAX_DEPTH) {
+    const para = lines.filter((line) => line.trim());
+    return para.length ? [`<p class="md-p">${para.map(mdInline).join("<br>")}</p>`] : [];
+  }
   const out = [];
   let i = 0;
   while (i < lines.length) {
@@ -1082,7 +1190,7 @@ function renderMarkdown(src) {
       while (i < lines.length && /^\s{0,3}>/.test(lines[i])) {
         quoted.push(lines[i++].replace(/^\s{0,3}>\s?/, ""));
       }
-      out.push(`<blockquote class="md-quote">${renderMarkdown(quoted.join("\n"))}</blockquote>`);
+      out.push(`<blockquote class="md-quote">${mdBlocks(quoted, depth + 1).join("")}</blockquote>`);
       continue;
     }
     // 表格: 表头 + |---|---| 分隔行, 缺分隔行就当普通段落
@@ -1101,19 +1209,12 @@ function renderMarkdown(src) {
           .join("")}</tbody></table>`);
       continue;
     }
-    const ordered = /^\s*(\d+)\.\s+/.exec(line);
-    if (ordered || /^\s*[-*+]\s+/.test(line)) {
-      const item = ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
-      const items = [];
-      while (i < lines.length) {
-        const m = item.exec(lines[i]);
-        if (!m) break;
-        items.push(`<li>${mdInline(m[1])}</li>`);
-        i++;
-      }
+    if (MD_LIST_ITEM.test(line)) {
+      const { ordered, start, items, next } = mdSplitList(lines, i);
       const tag = ordered ? "ol" : "ul";
-      const start = ordered ? ` start="${Number(ordered[1])}"` : "";
-      out.push(`<${tag} class="md-list"${start}>${items.join("")}</${tag}>`);
+      out.push(`<${tag} class="md-list"${ordered ? ` start="${start}"` : ""}>${
+        items.map((item) => mdItem(mdBlocks(item, depth + 1))).join("")}</${tag}>`);
+      i = next;
       continue;
     }
     // 段落: 到空行或下一个块级为止; 单换行即断行(sender 会补 markdown 硬换行)
@@ -1125,7 +1226,7 @@ function renderMarkdown(src) {
     if (!para.length) { para.push(lines[i++]); }      // 兜底: 绝不空转
     out.push(`<p class="md-p">${para.map(mdInline).join("<br>")}</p>`);
   }
-  return out.join("");
+  return out;
 }
 
 /** 文本里的 URL 变可点链接; 其余内容一律转义 */
