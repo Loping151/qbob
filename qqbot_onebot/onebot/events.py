@@ -97,6 +97,14 @@ def private_message_event(
     }
 
 
+def poke_event(self_id: int, ts: int, user_id: int, target_id: int,
+               group_id: int = 0) -> dict:
+    """戳一戳: 群聊带 group_id; 私聊没有, 另按 go-cqhttp 带 sender_id."""
+    where = {"group_id": group_id} if group_id else {"sender_id": user_id}
+    return notice_event(self_id, "notify", ts, sub_type="poke",
+                        user_id=user_id, target_id=target_id, **where)
+
+
 def notice_event(self_id: int, notice_type: str, ts: int, **fields) -> dict:
     event = {
         "time": ts,

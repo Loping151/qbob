@@ -51,6 +51,7 @@ _MESSAGE = {
             "union_group_openid"),   # 跨应用群 openid, 绑了第三方应用才有值
     "author": _USER, "message_scene": _SCENE, "attachments": _ATTACHMENT,
     "mentions": _MENTION, "ark_data": _ARK, "msg_elements": _ELEMENT,
+    "nudge": {"action": None, "from": _USER, "to": {**_USER, **_leaf("is_you")}},   # 戳一戳
     # 引用消息带: msg_nodes 是被引用的那条(保留 @ 的人名)
     "parallel_message": {"msg_nodes": _ELEMENT},
 }

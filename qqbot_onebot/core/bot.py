@@ -115,6 +115,15 @@ def _load_perms(raw: str) -> dict[str, bool]:
             if isinstance(data, dict) else {})
 
 
+def _nudge_target(data: dict) -> dict | None:
+    """戳一戳(message_type=104)里被戳的一方; 不是戳一戳、或没说戳了谁时为 None."""
+    nudge = data.get("nudge")
+    target = nudge.get("to") if isinstance(nudge, dict) else None
+    if data.get("message_type") == 104 and isinstance(target, dict) and target.get("id"):
+        return target
+    return None
+
+
 # 正在处理的平台原始事件(透传用), 每个事件在自己的 task 里. sent: 已透传过
 _RAW_EVENT: ContextVar[dict | None] = ContextVar("qqbot_raw_event", default=None)
 # 这些事件在转成 OneBot 事件下发时顺带透传(同一道闸); 其余只看名单
@@ -1532,7 +1541,7 @@ class BotInstance:
                 self.unparsed.record(f"message_type={msg_type}",
                                      "合并转发/聊天记录: 未识别结构, 需补解析",
                                      data, self.appid)
-        elif msg_type not in (0, 3, 103, None):
+        elif msg_type not in (0, 3, 103, None) and _nudge_target(data) is None:
             self.unparsed.record(f"message_type={msg_type}",
                                  "未支持的消息形态", data, self.appid)
 
@@ -1575,7 +1584,7 @@ class BotInstance:
         reason: not_enabled(群未启用/私聊黑名单) / noncompliant(群没开主动发言或全量接收)
         / quota(主动消息日配额用完, 静默中).
         """
-        if not plugins.has_hook("message_blocked"):
+        if event["post_type"] != "message" or not plugins.has_hook("message_blocked"):
             return
         blocked: dict[str, Any] = {
             "reason": reason, "enabled": self.peer_enabled(chat_type, peer_openid)}
@@ -1657,7 +1666,11 @@ class BotInstance:
         author = data.get("author") or {}
         group_openid = data.get("group_openid", "")
         user_openid = author.get("member_openid") or author.get("id", "")
-        if not at_me:
+        poked = _nudge_target(data)
+        if poked is not None:
+            # 不是 @; 也不拿来认定开了全量接收(只收 @ 的群推不推, 文档没说)
+            at_me = False
+        elif not at_me:
             # 能收到非 @ 消息本身就证明该群开了"接收全部消息"
             await self._note_recv_all(group_openid)
         nickname = clean_name(str(author.get("username") or ""))
@@ -1681,7 +1694,8 @@ class BotInstance:
             (str(self.self_id), "all")
             for seg in content_segs
         )
-        builtin = None if at_others else match_builtin(command_text)
+        # 戳一戳的文案以昵称开头, 不能拿去认指令
+        builtin = None if at_others or poked else match_builtin(command_text)
         # @bot 的消息下发不了时要交给插件(message_blocked)
         notify_at = (at_me or at_in_text) and plugins.has_hook("message_blocked")
 
@@ -1755,9 +1769,21 @@ class BotInstance:
             self.appid, "group", group_openid, group_virtual, user_virtual,
             qq_msg_id, segments, sender, ts, msg_idx=self._msg_idx_of(data),
         )
-        event = ob_events.group_message_event(
-            self.self_id, group_virtual, user_virtual, mid, segments, sender, ts,
-        )
+        if poked is not None:
+            # 只发通知, 不再当文字消息下发; 照常落库是为了去重和被动回复
+            if poked.get("is_you") or poked["id"] == state.bot_openid:
+                target = self.self_id
+            else:
+                target = await self.idmap.to_virtual(
+                    self.appid, "user", str(poked["id"]),
+                    nickname=str(poked.get("username") or ""),
+                    union_openid=poked.get("union_openid") or None)
+            event = ob_events.poke_event(
+                self.self_id, ts, user_virtual, target, group_id=group_virtual)
+        else:
+            event = ob_events.group_message_event(
+                self.self_id, group_virtual, user_virtual, mid, segments, sender, ts,
+            )
 
         # 已落库, 往后一律 return True
         if not await self._group_gate(group_openid, command_text, recheck=notify_at):
@@ -1849,7 +1875,8 @@ class BotInstance:
         )
 
         quoted_mid = int(reply["data"]["id"]) if reply else 0
-        builtin = match_builtin(text)
+        poked = _nudge_target(data)
+        builtin = None if poked else match_builtin(text)
         if builtin is not None:
             consumed = await self.builtin.handle(
                 builtin[0], builtin[1], "private", user_openid, user_openid,
@@ -1864,9 +1891,15 @@ class BotInstance:
             ):
                 return
 
-        event = ob_events.private_message_event(
-            self.self_id, user_virtual, mid, segments, sender, ts,
-        )
+        if poked is not None:
+            # 私聊的被戳方不带 is_you: 不是戳自己就是戳 bot
+            event = ob_events.poke_event(
+                self.self_id, ts, user_virtual,
+                user_virtual if poked["id"] == user_openid else self.self_id)
+        else:
+            event = ob_events.private_message_event(
+                self.self_id, user_virtual, mid, segments, sender, ts,
+            )
         if not self.peer_enabled("private", user_openid):
             self.note_drop(f"私聊 {user_virtual}", "用户在黑名单")
             await self._notify_blocked("not_enabled", "private", user_openid, mid, event)

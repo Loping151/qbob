@@ -6,7 +6,7 @@
 
 **QQ 官方机器人 → OneBot v11**，简称 qbob
 
-[![version](https://img.shields.io/badge/version-0.2.11-12B7F5)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.2.12-12B7F5)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![OneBot](https://img.shields.io/badge/OneBot-v11-black)](https://github.com/botuniverse/onebot-11)
 [![QQ Bot](https://img.shields.io/badge/QQ%20Bot-API%20v2-12B7F5)](https://bot.q.qq.com/wiki/)
@@ -143,7 +143,7 @@ journalctl -u qqbot-onebot -f
 
 **支持**：发消息（文本、图片、语音、视频、文件、引用）、撤回、`get_msg`、消息历史、
 群信息、群公告（读）、群禁言、移出群成员、入群申请审批、上传文件、取文件、登录信息等。
-事件有群消息、私聊消息、bot 进退群、成员进退群、设为/取消管理员、入群申请、好友添加、按钮点击。
+事件有群消息、私聊消息、bot 进退群、成员进退群、设为/取消管理员、入群申请、好友添加、戳一戳、按钮点击。
 
 **降级**：
 
@@ -151,7 +151,7 @@ journalctl -u qqbot-onebot -f
 |---|---|
 | 合并转发 | 群聊发一张「聊天记录」卡片，经腾讯文档跳转打开网页（可改回链接）；私聊逐条发送 |
 | 表情回应 `set_msg_emoji_like` | 引用那条消息回一个 emoji |
-| 戳一戳 | 一条「@对方 戳了戳你」 |
+| 主动戳一戳 | 一条「@对方 戳了戳你」 |
 | @某人 | 群聊用 markdown 真 @；私聊为「@昵称」文本 |
 | @全体成员 | bot 是群管且群主没关掉机器人的「@全体成员」权限时 markdown 真 @全体（平台限每群每天 1 次）；其余为「@全体成员」文本 |
 | QQ 表情 `face` | 对应的 emoji |
@@ -161,7 +161,7 @@ journalctl -u qqbot-onebot -f
 
 **无法实现**（调用时静默，返回 `retcode=1404`）：全员禁言、设管理员、改群名片、改群名、退群、头衔、
 匿名、群公告与精华的写入、群文件管理、点赞、删好友、OCR、cookies 等。
-平台也不推送撤回、戳一戳、禁言等通知。
+平台也不推送撤回、禁言等通知。
 
 逐个动作的列表见[接口文档](docs/api.md#支持矩阵)。
 
