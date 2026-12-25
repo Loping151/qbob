@@ -71,8 +71,8 @@ _ACQUIRE = object()
 # 做卡片封面时拉原图的大小上限
 COVER_FETCH_MAX = 30 * 1024 * 1024
 # 写进 markdown 的图只认实测过的格式, 之外的单独发.
-# 大小: 平台转存像是限时, 大了会成破图而接口照样回成功(一条 8 张各 1.5MB、4 张各 2.4MB 全好,
-# 5MB 四张坏一张, 10MB 以上全坏), 超过的先压
+# 大小: 平台转存像是限时, 越大越容易失败(2MB 上下偶尔一张, 5MB 四张坏一张, 10MB 以上全坏),
+# 超过的先压, 偶发的靠重试(见 IMAGE_REHOST_CODE)
 MD_IMAGE_FORMATS = {"PNG", "JPEG", "GIF"}
 MD_IMAGE_MAX = 2500 * 1000
 # 高宽比超过这个的长图在 markdown 里只剩一条细线, 单独发
@@ -102,8 +102,11 @@ PEER_REFUSED_CODES = {40054004, 40054013}
 USER_REJECT_CODE = 40054013     # 用户拒收(关了主动消息推送)
 # 瞬时故障 / bot 短暂离线. 50055002/40054006/340067 是单聊表的; 50035006 表外(HTTP 500
 # 「消息发送异常，请稍后重试」)
+# markdown 里的图转存失败: 带了 force_verify_image_resource 才报, 不带照样发出、群里是破图.
+# 文档写的是 40034004, 实测是这个(HTTP 500); 同一张图再发多半就好
+IMAGE_REHOST_CODE = 50035007
 TRANSIENT_CODES = {50055001, 50055006, 40034004, 40054016,
-                   50055002, 40054006, 340067, 50035006}
+                   50055002, 40054006, 340067, 50035006, IMAGE_REHOST_CODE}
 # 瞬时故障框架内重试(全局选项 retry_transient): 各次重试前的等待秒数, 另加随机抖动.
 # 平台文档(错误处理与重试策略)只让重试 5xxxxxxx, 无限重试会被暂停接口; 这里最多 2 次,
 # 40034004(富媒体转存失败「请重试」)实测重试一次就过.
@@ -1751,8 +1754,8 @@ class Sender:
         """图片 -> (能写进群聊 markdown 的 ![..](..), 直链); size: 显示的宽高, 不给按原图;
         比例跟原图不同时客户端居中裁切, 点开仍是整张.
 
-        传到群里取 CDN 直链. 平台拉不到图也回成功、群里显示破图, 所以稍有不稳就返回 None 让调用方
-        另想办法: 没有新鲜 rkey、格式没实测过、压不到能转存的大小、直链取不到、高宽比超过 max_ratio.
+        传到群里取 CDN 直链, 发送时平台再转存(失败的重试与改发见 _send_one). 稍有不稳就返回 None
+        让调用方另想办法: 没有新鲜 rkey、格式没实测过、压不到能转存的大小、直链取不到、高宽比超过 max_ratio.
         图片违规抛 SendError(1400).
         """
         rkey = cdnkeys.fresh().get("1407")
@@ -1857,6 +1860,9 @@ class Sender:
         plain_fallback = body.pop("_plain_fallback", None)
         card_fallback = body.pop("_card_fallback", None)
         image_fallback = body.pop("_image_fallback", None)
+        markdown = body.get("markdown")
+        if isinstance(markdown, dict) and _OWN_MD_IMAGE_RE.search(str(markdown.get("content"))):
+            body["markdown"] = {**markdown, "force_verify_image_resource": True}
         # 卡片带引用: 接口照样回 200, 客户端却只显示「请使用新版手机QQ进行查看」
         # (2026-11-01 实测, 同一张卡片不带引用就正常). 后端传了 reply 也剥掉, 保证卡片能看;
         # 卡片被拒改发文字时引用再挂回去
@@ -1913,6 +1919,9 @@ class Sender:
         try:
             resp = await self._post_at_all(chat_type, peer_openid, body)
         except QQApiError as exc:
+            can_retry = (retry < len(TRANSIENT_RETRY_DELAYS)
+                         and self._option("retry_transient", True))
+            image_lost = exc.code == IMAGE_REHOST_CODE and not can_retry
             if body.get("msg_type") == 8 and card_fallback is not None and (
                 exc.code in CARD_REJECT_CODES
                 or (exc.status == 400 and exc.code not in _SESSION_CODES)
@@ -1928,7 +1937,7 @@ class Sender:
                                             prefer_mid, cdn_urls, slot=slot,
                                             wakeup=wakeup)
             if image_fallback is not None and (
-                exc.code in MARKDOWN_REJECT_CODES - URL_BLOCK_CODES
+                image_lost or exc.code in MARKDOWN_REJECT_CODES - URL_BLOCK_CODES
                 or (exc.status == 400 and exc.code not in _SESSION_CODES)
             ):
                 # 带图的 markdown 被拒 -> 同一名额改发图文消息(@ 退成文字)
@@ -1941,7 +1950,7 @@ class Sender:
                 return await self._send_one(chat_type, peer_openid, fallback,
                                             prefer_mid, cdn_urls, slot=slot)
             if body.get("msg_type") == 2 and plain_fallback is not None and (
-                exc.code in MARKDOWN_REJECT_CODES
+                image_lost or exc.code in MARKDOWN_REJECT_CODES
                 or (exc.status == 400 and exc.code not in _SESSION_CODES)
             ):
                 # markdown 被拒 -> 同一 msg_id/msg_seq 名额改发纯文本
@@ -2005,8 +2014,7 @@ class Sender:
                 raise SendError(1503, f"主动消息无权限: {exc.message}") from exc
             elif exc.code in TRANSIENT_CODES:
                 self.bot.note_send_error("transient", exc.code, peer_openid)
-                if (retry < len(TRANSIENT_RETRY_DELAYS)
-                        and self._option("retry_transient", True)):
+                if can_retry:
                     # 框架内重试: 同一名额(同 msg_id/msg_seq)再发
                     delay = TRANSIENT_RETRY_DELAYS[retry] * (1 + random.random() * RETRY_JITTER)
                     logger.warning("[%s] 平台暂时性故障 %s %s, %.1fs 后重试 %d/%d",
