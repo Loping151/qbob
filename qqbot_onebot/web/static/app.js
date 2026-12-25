@@ -2440,7 +2440,7 @@ async function renderStorage(main) {
         ${row("文件", `${fmtBytes(db.file)} <span class="muted">+ WAL ${fmtBytes(db.wal)}</span>`)}
         ${row("实际数据", fmtBytes(db.used))}
         ${row("可回收", `${fmtBytes(db.reclaimable)} <span class="muted">删掉的数据留下的空页，会被复用；压缩后还给磁盘</span>`)}
-        ${row("消息保留", `${db.message_ttl_days} 天，最多 50 万条，每小时清一次`)}
+        ${row("消息保留", `${db.message_ttl_days} 天，最多 ${db.message_rows_max / 10000} 万条，每小时清一次`)}
         <div class="table-wrap"><table><thead><tr><th>内容</th><th>行数</th></tr></thead><tbody>
           ${Object.entries(db.rows).map(([t, n]) =>
             `<tr><td>${esc(TABLE_LABEL[t] || t)}</td><td class="mono">${Number(n).toLocaleString()}</td></tr>`).join("")}

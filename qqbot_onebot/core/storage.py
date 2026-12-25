@@ -11,6 +11,7 @@ import logging.handlers
 import time
 from pathlib import Path
 
+from ..db import MESSAGE_ROWS_MAX
 from . import unparsed as unparsed_log
 
 logger = logging.getLogger("qqbot.storage")
@@ -75,6 +76,7 @@ async def snapshot(manager) -> dict:
             "reclaimable": free * page_size,
             "rows": rows,
             "message_ttl_days": config.message_ttl_days,
+            "message_rows_max": MESSAGE_ROWS_MAX,
         },
         "media": {"path": str(config.media_dir), "bytes": media_bytes,
                   "files": media_files, "ttl_hours": config.media_ttl_hours},

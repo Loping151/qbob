@@ -264,6 +264,9 @@ MIGRATIONS = [
 # 老库里已不再需要的索引, 启动时删掉
 DROPPED_INDEXES = ("idx_msg_qqid",)
 
+# 消息总数兜底, 只防异常爆量: 实测每天约 13 万条, 7 天约 90 万
+MESSAGE_ROWS_MAX = 1_500_000
+
 
 class Database:
     # 写入攒批: execute/executemany 不逐条提交, 最多等 COMMIT_DELAY 秒或攒满
@@ -434,11 +437,11 @@ class Database:
         await self._delete_chunked(
             "DELETE FROM forward_pages WHERE token IN ("
             " SELECT token FROM forward_pages WHERE ts < ? LIMIT ?)", (cutoff,))
-        # 总量兜底, 只防异常爆量: 实测每天约 13 万条, 7 天约 90 万
+        # 总量兜底
         await self._delete_chunked(
             "DELETE FROM messages WHERE mid IN (SELECT mid FROM ("
-            "  SELECT mid FROM messages ORDER BY ts DESC LIMIT -1 OFFSET 1500000"
-            ") LIMIT ?)", ())
+            "  SELECT mid FROM messages ORDER BY ts DESC LIMIT -1 OFFSET ?"
+            ") LIMIT ?)", (MESSAGE_ROWS_MAX,))
         # 过期 file_info 平台已失效
         await self.execute("DELETE FROM media_cache WHERE expires_at < ?", (now,))
         # 过期的被动回复凭据
