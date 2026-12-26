@@ -57,8 +57,8 @@ from ..onebot.segments import emoji_of, normalize_message, with_file_ids
 from . import avatars, cards, cdnkeys, forwardpage, textimg
 from .repeat import RepeatGuard, fingerprint
 from .quota import BEIJING
-from .textimg import (CODE_RE, TEXT_IMAGE_MAX_SOURCE, TEXT_IMAGE_MIN_CHARS, extract_links,
-                      has_math, looks_like_markdown)
+from .textimg import (CODE_BLOCK_RE, CODE_RE, TEXT_IMAGE_MAX_SOURCE, TEXT_IMAGE_MIN_CHARS,
+                      TEXT_IMAGE_MIN_CODE_LINES, extract_links, has_math, looks_like_markdown)
 from .uploader import MediaTooLarge
 
 if TYPE_CHECKING:
@@ -1622,8 +1622,9 @@ class Sender:
         await self.bot.emit(event, raw=False)
 
     async def _maybe_imagify(self, payload: dict, min_chars: int = TEXT_IMAGE_MIN_CHARS,
+                             min_code_lines: int = TEXT_IMAGE_MIN_CODE_LINES,
                              peer_openid: str = "") -> list[dict]:
-        """单条文本超过阈值 -> 渲染成图片, 链接另发一条(图里点不了).
+        """单条文本太长 -> 渲染成图片, 链接另发一条(图里点不了). markdown 代码块看行数, 其余看字数.
 
         @ 标签摘出来, 与图合成一条(合不成就发在图前面); 含兑换码、指令标签或公式的不转图; 渲染失败原样发文本.
         """
@@ -1637,7 +1638,10 @@ class Sender:
             source = str(payload.get("content", ""))
         at_tags = _AT_USER_TAG_RE.findall(source)
         body = _AT_USER_TAG_RE.sub("", source).strip()
-        if len(body) <= min_chars:
+        code = CODE_BLOCK_RE.findall(body) if payload.get("msg_type") == 2 else []
+        # 减去首尾两行 ```
+        code_lines = sum(max(block.count("\n") - 1, 1) for block in code)
+        if len(body) - sum(map(len, code)) <= min_chars and code_lines <= min_code_lines:
             return [payload]
         # 兑换码进了图就复制不了
         if _COPY_CODE_RE.search(body):

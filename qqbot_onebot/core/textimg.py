@@ -37,6 +37,8 @@ logger = logging.getLogger("qqbot.textimg")
 
 # 原文超过此字符数转图片
 TEXT_IMAGE_MIN_CHARS = 300
+# 转图是为了少占聊天框的高度: markdown 代码块不折行(超宽横向滚动), 只看行数, 超过这么多行才转
+TEXT_IMAGE_MIN_CODE_LINES = 15
 # 摘进 content 的链接数上限
 TEXT_IMAGE_MAX_LINKS = 5
 # 渲染只看前这么多字(再长也画不下), sender 在事件循环上做链接处理前也先截到这里
@@ -103,8 +105,9 @@ def looks_like_markdown(text: str) -> bool:
     return bool(_MD_RE.search(text))
 
 
-# 代码块(没闭合的到末尾)与行内代码. 不认 ~~~: 多半是「好耶~~~」这样的语气
-CODE_RE = re.compile(r"```.*?(?:```|$)|`[^`\n]+`", re.S)
+# 代码块(没闭合的到末尾), 不认 ~~~: 多半是「好耶~~~」这样的语气; CODE_RE 连行内代码
+CODE_BLOCK_RE = re.compile(r"```.*?(?:```|$)", re.S)
+CODE_RE = re.compile(CODE_BLOCK_RE.pattern + r"|`[^`\n]+`", re.S)
 
 
 # ---- LaTeX 公式: QQ 的 markdown 消息会排版(文档没写, 2026-12-21 实测私聊、群聊都行;
