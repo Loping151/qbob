@@ -57,7 +57,7 @@ from ..onebot.segments import emoji_of, normalize_message, with_file_ids
 from . import avatars, cards, cdnkeys, forwardpage, textimg
 from .repeat import RepeatGuard, fingerprint
 from .quota import BEIJING
-from .textimg import (TEXT_IMAGE_MAX_SOURCE, TEXT_IMAGE_MIN_CHARS, extract_links,
+from .textimg import (CODE_RE, TEXT_IMAGE_MAX_SOURCE, TEXT_IMAGE_MIN_CHARS, extract_links,
                       has_math, looks_like_markdown)
 from .uploader import MediaTooLarge
 
@@ -151,8 +151,12 @@ _OWN_MD_IMAGE_RE = re.compile(
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(\s*(https?://[^\s)]+)\s*\)")
 
 
+# 带捕获组切开, 奇数段即代码
+_CODE_SPLIT_RE = re.compile(f"({CODE_RE.pattern})", CODE_RE.flags)
+
+
 def extract_md_images(text: str) -> tuple[str, list[str]]:
-    """把 markdown 图片抽成原生富媒体图片(不带 #宽px #高px 渲染会坏), 正文只留说明."""
+    """把 markdown 图片抽成原生富媒体图片(不带 #宽px #高px 渲染会坏), 正文只留说明; 代码里的不动."""
     urls: list[str] = []
 
     def replace(match: re.Match) -> str:
@@ -162,7 +166,9 @@ def extract_md_images(text: str) -> tuple[str, list[str]]:
         alt = re.sub(r"#\d+px", "", match.group(1)).strip()
         return alt
 
-    return _MD_IMAGE_RE.sub(replace, text), urls
+    parts = _CODE_SPLIT_RE.split(text)
+    return "".join(part if index % 2 else _MD_IMAGE_RE.sub(replace, part)
+                   for index, part in enumerate(parts)), urls
 
 
 def to_markdown_content(text: str) -> str:
@@ -288,8 +294,6 @@ _PASSIVE_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 # 指令标签(input 填入输入框 / enter 直接发送), 只在 markdown 里生效
 _CMD_TAG_RE = re.compile(r"<qqbot-cmd-(?:input|enter)\b[^>]*>", re.IGNORECASE)
-# 文本改写要跳过标签: 带捕获组切开, 奇数段即标签
-_CMD_TAG_SPLIT_RE = re.compile(f"({_CMD_TAG_RE.pattern})", re.IGNORECASE)
 _CMD_TAG_ATTR_RE = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
 _CMD_ENTER_NAME_RE = re.compile(r"<qqbot-cmd-enter\b", re.IGNORECASE)
 
@@ -310,11 +314,17 @@ def strip_cmd_tags(text: str) -> str:
 
 # 已有的 markdown 链接: 角标要补进它的显示文字里. 显示文字不含方括号, 一串 [ 也是线性
 _MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\((https?://[^\s)]+)\)")
+# 收短链接要跳过代码、已有的链接和指令标签: 往里塞 [x](y) 会显示成原文, 或让标签失效.
+# 带捕获组切开, 奇数段即跳过的
+_KEEP_SPLIT_RE = re.compile(
+    rf"({CODE_RE.pattern}|\[[^\[\]]+\]\(https?://[^\s)]+\)|{_CMD_TAG_RE.pattern})",
+    re.S | re.IGNORECASE)
+
 
 def prepare_image_text(body: str) -> tuple[str, list[str]]:
     """转图前的链接处理: 返回 (渲染用 md 源, 链接 URL 列表).
 
-    裸 URL 一律收成 [请点击 域名](url); 链接编角标 ⟦n⟧(排成上标), 与单发的
+    裸 URL 一律收成 [请点击 域名](url), 代码里的不动; 链接编角标 ⟦n⟧(排成上标), 与单发的
     链接消息里的 [n] 对应, 同一 URL 共用一个. 在事件循环上跑, 先截到渲染上限
     (多留一个字, 渲染端据此在图末注明截断).
     """
@@ -326,9 +336,9 @@ def prepare_image_text(body: str) -> tuple[str, list[str]]:
         n = index.get(url)
         return f"⟦{n}⟧" if n else ""
 
-    def replace_md(match: re.Match) -> str:
-        label, url = match.group(1), match.group(2)
-        return f"[{label}{mark(url)}]({url})"
+    def keep(part: str) -> str:
+        link = _MD_LINK_RE.fullmatch(part)
+        return f"[{link.group(1)}{mark(link.group(2))}]({link.group(2)})" if link else part
 
     def replace_bare(match: re.Match) -> str:
         url, tail = _split_url_tail(match.group(0))
@@ -336,9 +346,9 @@ def prepare_image_text(body: str) -> tuple[str, list[str]]:
             return match.group(0)
         return f"[请点击 {domain_label(url)}{mark(url)}]({url}){tail}"
 
-    source = _MD_LINK_RE.sub(replace_md, body)
-    source = _SHORTEN_URL_RE.sub(replace_bare, source)
-    return source, links
+    parts = _KEEP_SPLIT_RE.split(body)
+    return "".join(keep(part) if index % 2 else _SHORTEN_URL_RE.sub(replace_bare, part)
+                   for index, part in enumerate(parts)), links
 
 
 def recall_hint_for(bot_role: str) -> str:
@@ -356,7 +366,7 @@ class SendError(Exception):
 # 长链接一律收成 [请点击 域名主体](url), 不设域名/路径白名单
 SHORTEN_URL_MIN = 45
 # (?<!\]\(): 已是 markdown 链接目标的 URL 不能再包一层
-_SHORTEN_URL_RE = re.compile(r"(?<!\]\()https?://[^\s<>\"')\]]+")
+_SHORTEN_URL_RE = re.compile(r"(?<!\]\()https?://[^\s<>\"'`)\]]+")
 # URL 末尾粘着的标点不算链接
 _URL_TAIL_PUNCT = "。，、；：！？…）】》」』.,;:!?"
 # 公共后缀里带两段的(com.cn 这类), 取主体时要多退一级
@@ -392,10 +402,12 @@ def _split_url_tail(url: str) -> tuple[str, str]:
 def shorten_urls_md(text: str, min_len: int = SHORTEN_URL_MIN) -> str:
     """把长链接换成 [请点击 域名主体](url) 的 markdown 形式.
 
-    一条消息里要么全换要么全不换(按最长那条判), 免得参差. 只用于 markdown 版.
+    一条消息里要么全换要么全不换(按最长那条判), 免得参差; 代码、已有的链接、指令标签里的
+    不换也不参与判断. 只用于 markdown 版.
     """
+    parts = _KEEP_SPLIT_RE.split(text)
     if not any(len(_split_url_tail(m.group(0))[0]) >= min_len
-               for m in _SHORTEN_URL_RE.finditer(text)):
+               for part in parts[::2] for m in _SHORTEN_URL_RE.finditer(part)):
         return text
 
     def replace(match: re.Match) -> str:
@@ -404,8 +416,6 @@ def shorten_urls_md(text: str, min_len: int = SHORTEN_URL_MIN) -> str:
             return match.group(0)       # 残缺 URL(裸 scheme 之类)不硬包
         return f"[请点击 {domain_label(url)}]({url}){tail}"
 
-    # 指令标签属性里的 URL 被包成 [x](y) 会让标签失效, 整段跳过
-    parts = _CMD_TAG_SPLIT_RE.split(text)
     return "".join(part if index % 2 else _SHORTEN_URL_RE.sub(replace, part)
                    for index, part in enumerate(parts))
 
