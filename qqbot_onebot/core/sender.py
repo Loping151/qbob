@@ -1498,6 +1498,9 @@ class Sender:
                         for part, out in zip(parts, outs):
                             expanded.extend([part] if out is None else out)
                 payloads = expanded
+                for payload in payloads:
+                    # 插件自己把图写进 markdown 的: 落库与回报也用直链
+                    cdn_urls.update(payload.pop("_cdn_urls", {}))
             if wakeup and len(payloads) > 1:
                 # 平台每个周期只收一条, 拆开发的话后几条必被拒, 名额还白用掉
                 raise SendError(
