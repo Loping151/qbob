@@ -6,10 +6,11 @@
 - <qqbot-at-user/> 与 <qqbot-cmd-input/enter/> 只在 msg_type=2 生效, 进纯文本会坏
   => "@某人 + 图片" 要同一气泡, 图得写成 markdown 图片(见 _embed_images), 群里才行; 写不成就拆两条.
 - markdown 图片: 要带宽高; 平台发送时转存, 之后地址失效也不影响; 拉不到默认不报错、群里显示破图(见 IMAGE_REHOST_CODE).
+  动图在手机上只显示第一帧, 点开才播(怎么标大小、走不走素材接口都一样); 富媒体的才会自己动.
 - 群聊不认 <qqbot-cmd-enter/>(整条 40034106) => 群聊出站换成 <qqbot-cmd-input/>.
 - 引用回复的 message_reference.message_id 只认 msg_idx(REFIDX_xxx).
 
-群里图文混排整段写成一条 markdown; 私聊、markdown 关闭或图写不进去时一条富媒体只能带一张图,
+群里图文混排整段写成一条 markdown; 私聊、markdown 关闭、动图或图写不进去时一条富媒体只能带一张图,
 配对规则(见 group_items): 首段是文本 -> 文字归后面最近的图, 末尾多出的单独发;
 首段是图片 -> 文字归前面最近的图.
 
@@ -445,6 +446,15 @@ def _defang_urls(text: str) -> str:
         lambda m: m.group(0) if cdnkeys.is_cdn(m.group(0)) else m.group(0).replace(".", "．"),
         text,
     )
+
+
+def _is_moving(blob: bytes) -> bool:
+    try:
+        from PIL import Image  # noqa: PLC0415
+        with Image.open(io.BytesIO(blob)) as src:
+            return getattr(src, "is_animated", False)
+    except Exception:
+        return False
 
 
 def _fit_md_image(blob: bytes) -> tuple[bytes, int, int] | None:
@@ -1785,7 +1795,7 @@ class Sender:
         """群聊图文混排: 图写成 markdown 并进文字条目, 整段按原来的先后成一条.
 
         富媒体消息放不了 @, 一条只能一张图, 字还总在图下面. 只有图的、本来就是一图在上纯文本
-        在下的不动; 写不进 markdown 的图(见 md_image)留着单独发.
+        在下的不动; 动图(手机上不会动)和写不进 markdown 的图(见 md_image)留着按富媒体发.
         """
         images = [i for i in run if i.get("file_type") == FILE_TYPE_IMAGE][:MD_IMAGE_MAX_COUNT]
         texts = [i for i in run if i["kind"] == "text"]
@@ -1801,14 +1811,16 @@ class Sender:
                  "parts": [i]} if shown.get(id(i)) else i for i in run]
 
     async def _md_image_of(self, item: dict, peer_openid: str, cdn_urls: dict[str, str]) -> str:
-        """图片条目 -> 写进 markdown 的 ![..](..); 写不进去返回空串."""
+        """图片条目 -> 写进 markdown 的 ![..](..); 动图和写不进去的返回空串."""
         url, token = item["url"], item.get("token")
         path = self.bot.media.resolve(token) if token else None
         if path is not None:
             blob = await asyncio.to_thread(path.read_bytes)
         else:
             blob = await self._fetch_bytes(cdnkeys.refresh(url))
-        done = await self.md_image(peer_openid, blob, box=MD_IMAGE_BOX) if blob else None
+        if not blob or await asyncio.to_thread(_is_moving, blob):
+            return ""
+        done = await self.md_image(peer_openid, blob, box=MD_IMAGE_BOX)
         if done is None:
             return ""
         shown, cdn_urls[url] = done
