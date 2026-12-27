@@ -75,6 +75,8 @@
 - bot 自己发的消息也会作为普通 `message` 事件下发一份(`user_id` = `self_id`), 每 bot 可关。
   发送时给的 `base64://`、本地文件在这份事件里(以及 `get_msg`)换成 QQ CDN 直链、平台签名链接或
   `media://` 引用(可原样再发), 合并转发节点里的也一样, 不回传原始 base64。
+- 收到的 markdown 消息(别的 bot 发的)里的图 `![说明 #宽px #高px](地址)` 切成 `image` 段, 其余文字照旧;
+  引用这类消息时 `get_msg` 里也是 `image` 段。
 - 按钮点击: `notice_type = "qqbot_interaction"`, 字段 `interaction_id`、`data`(平台原样)、
   `chat_type`、`scene`、`group_id`、`user_id`。本服务已替你回执平台。
   用户在 bot 资料页开关私聊主动消息也走这个通知(`data.resolved.authorize_data`, 开着带 `switch: true`),

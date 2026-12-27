@@ -33,8 +33,8 @@ from ..db import Database
 from ..idmap import IdMap
 from ..qq.api import BATCH_REMOVE_MAX, QQApiClient, QQApiError
 from ..onebot import events as ob_events
-from ..onebot.segments import (ATTACHMENT_TAG_RE, clean_name, inline_markup,
-                               normalize_message, split_faces)
+from ..onebot.segments import (ATTACHMENT_TAG_RE, MD_IMAGE_TAG_RE, clean_name, inline_markup,
+                               normalize_message, split_faces, split_md_images)
 from ..plugin import HookContext, registry as plugins
 from .access import AccessControl
 from .builtin import BuiltinCommands, match_builtin
@@ -1084,10 +1084,8 @@ class BotInstance:
         tail = text[pos:]
         if tail:
             segments.append({"type": "text", "data": {"text": tail}})
-        return self._split_faces(segments), at_me
-
-    # 内联表情标记切段(合并转发的节点也要用, 故在 segments.py)
-    _split_faces = staticmethod(split_faces)
+        # 切段的在 segments.py: 合并转发的节点也要用
+        return split_md_images(split_faces(segments)), at_me
 
     def _note_rkey(self, url: str) -> None:
         """记下入站直链里的 rkey 给转发网页用(见 cdnkeys); 落盘限一分钟一次."""
@@ -1415,8 +1413,9 @@ class BotInstance:
     ) -> tuple[int | None, bool]:
         """引用 idx 对不上时, 按内容特征在同会话消息里归属.
 
-        媒体按字节大小与外发的 media_sizes 求交、按平台文件名(内容哈希)与入站的
-        图片比; 文本要精确相等(也比插件改写后实际发出的文字). 先看近 30 分钟、
+        自己发的 markdown 图先按图认(见 _match_own_md_image). 其余媒体按字节大小与外发的
+        media_sizes 求交、按平台文件名(内容哈希)与入站的图片比; 文本要精确相等(也比插件
+        改写后实际发出的文字). 先看近 30 分钟、
         外发优先、取最近一条; 不中再往前找一天, 只认唯一一条.
         返回 (mid, 是否唯一候选), 都不中为 (None, False).
         """
@@ -1433,6 +1432,15 @@ class BotInstance:
                     pass
             if key := _media_key(att.get("filename")):
                 files.add(key)
+        if md_images := MD_IMAGE_TAG_RE.findall(text):
+            # 转存地址的末段是内容哈希, 与平台文件名同一套
+            files.update(filter(None, map(_media_key, md_images)))
+            text = "".join(seg["data"]["text"] for seg in
+                           split_md_images([{"type": "text", "data": {"text": text}}])
+                           if seg["type"] == "text").strip()
+            found = await self._match_own_md_image(chat_type, peer_openid, md_images[0], text)
+            if found[0] is not None:
+                return found
         if not text and not sizes and not files:
             return None, False
         # 引用 markdown 消息时平台可能给原文: 链接写回纯文本发送时的「文字 网址」;
@@ -1476,6 +1484,31 @@ class BotInstance:
         hits = self._quote_hits(rows, texts, sizes, files, out_only)
         picked = hits["out"] + hits["in"]
         return (picked[0], True) if len(picked) == 1 else (None, False)
+
+    async def _match_own_md_image(self, chat_type: str, peer_openid: str, url: str,
+                                  text: str) -> tuple[int | None, bool]:
+        """引用里 bot 自己发的 markdown 图 -> 是哪条消息: 图已被平台转存, 地址与记录里的直链
+        对不上, 拉下来按内容比. 同一张图发过几次的先挑文字也一样的, 取舍与下面的内容特征相同."""
+        if f"/{self.appid}/" not in url:
+            return None, False
+        try:
+            blob = await asyncio.wait_for(self.sender.fetch_bytes(url), 5)
+        except asyncio.TimeoutError:
+            blob = None
+        if not blob:
+            return None, False
+        now = int(time.time())
+        rows = await self.db.fetchall(
+            "SELECT mid, direction, content, media_sizes, sent_text, ts FROM messages"
+            " WHERE bot_appid=? AND chat_type=? AND peer_openid=? AND ts>=?"
+            " AND direction='out' AND instr(content, ?) ORDER BY mid DESC LIMIT 50",
+            (self.appid, chat_type, peer_openid, now - REPLY_MATCH_FAR,
+             f"fileid={cdnkeys.fileid_head(blob)}"))
+        same = self._quote_hits(rows, {text} - {""}, set(), set(), True)["out"]
+        picked = [row for row in rows if not same or row["mid"] in same]
+        if picked and (len(picked) == 1 or picked[0]["ts"] >= now - 1800):
+            return picked[0]["mid"], len(picked) == 1
+        return None, False
 
     @staticmethod
     def _quote_hits(rows, texts: set[str], sizes: set[int], files: set[str],

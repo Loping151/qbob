@@ -514,6 +514,8 @@ class MessagePlan:
         self.degraded: list[str] = []
         # 合并转发的节点先攒着: 能建网页就整批换成一条链接, 建不了才摊平
         self.forward_nodes: list[dict] = []
+        # 插件把转发改成直接显示图文时, 显示出来的那些段(记录与回报用)
+        self.forward_shown: list[dict] = []
         # 原始 file 字段 -> 本地媒体引用; 落库时替换 base64(否则被截断成残串)
         self.file_urls: dict[str, str] = {}
         # at all 能否用真 @全体(群聊 + markdown + bot 群管 + 当天没用过)
@@ -601,6 +603,21 @@ def merge_text_items(first: dict | None, second: dict) -> dict:
 
 
 _MEDIA_SEG_TYPES = ("image", "mface", "record", "video", "file")
+
+
+def _shown_segments(segments: list[dict], shown: list[dict]) -> list[dict]:
+    """转发被插件改成直接显示图文的(shown 非空), 节点换成显示出来的段: 后端只认最外层的 image 段,
+    留着节点的话引用它取不到图."""
+    if not shown:
+        return segments
+    out: list[dict] = []
+    for seg in segments:
+        if seg.get("type") not in ("forward", "node"):
+            out.append(seg)
+        elif shown:
+            out.extend(shown)
+            shown = []
+    return out
 
 
 def _swap_media_urls(segments: list[dict], file_urls: dict[str, str]) -> list[dict]:
@@ -1090,6 +1107,7 @@ class Sender:
         handled = await plugins.first(
             "forward_out", HookContext(self.bot, chat_type, peer_openid, plan), nodes)
         if isinstance(handled, dict):
+            plan.forward_shown = handled.get("segments") or []
             if handled.get("card"):
                 plan.add_card(handled["card"], handled["plain"], handled.get("md"))
             else:
@@ -1158,13 +1176,13 @@ class Sender:
         """图片段 -> 字节: QQ 直链换新 rkey 再拉, 外链直接拉, base64/本地读出来."""
         raw = str(data.get("url") or data.get("file") or "")
         if raw.startswith(("http://", "https://")):
-            return await self._fetch_bytes(cdnkeys.refresh(raw))
+            return await self.fetch_bytes(cdnkeys.refresh(raw))
         if not raw:
             return None
         blob, _ = await asyncio.to_thread(self.bot.media.load_bytes, raw)
         return blob
 
-    async def _fetch_bytes(self, url: str, limit: int = COVER_FETCH_MAX) -> bytes | None:
+    async def fetch_bytes(self, url: str, limit: int = COVER_FETCH_MAX) -> bytes | None:
         try:
             async with self.bot.http.get(
                     url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
@@ -1489,7 +1507,8 @@ class Sender:
                 _attach_suggestions(payloads, plan)
 
             first_mid: int | None = None
-            recorded = _swap_media_urls(normalize_message(message), plan.file_urls)
+            original = _shown_segments(normalize_message(message), plan.forward_shown)
+            recorded = _swap_media_urls(original, plan.file_urls)
             if chat_type != "private":
                 # 群里自动建议不显示(也没发), 记录里不留, 管理台与 QQ 里看到的一致
                 recorded = [seg for seg in recorded
@@ -1549,7 +1568,7 @@ class Sender:
                 # 首片在上传前就落库了, 这里回写
                 swap = {raw: cdn_urls.get(url, url) for raw, url in plan.file_urls.items()}
                 swap.update(cdn_urls)
-                recorded = _swap_media_urls(normalize_message(message), swap)
+                recorded = _swap_media_urls(original, swap)
                 await self.bot.store.update_content(first_mid, recorded)
             # 转发摊平成多条时附一条撤回提示, 引用它可整批撤回(见 builtin/recall.py)
             if is_forward and sent > 2 and self._option("recall_hint", True):
@@ -1831,7 +1850,7 @@ class Sender:
         if path is not None:
             blob = await asyncio.to_thread(path.read_bytes)
         else:
-            blob = await self._fetch_bytes(cdnkeys.refresh(url))
+            blob = await self.fetch_bytes(cdnkeys.refresh(url))
         if not blob or await asyncio.to_thread(_is_moving, blob):
             return ""
         done = await self.md_image(peer_openid, blob, box=MD_IMAGE_BOX)

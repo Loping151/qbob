@@ -352,7 +352,8 @@ _RESULT_OK = {
     "forward_out": lambda r: isinstance(r, str) or (
         isinstance(r, tuple) and len(r) == 2 and all(isinstance(x, str) for x in r)) or (
         isinstance(r, dict) and isinstance(r.get("card"), (dict, type(None)))
-        and isinstance(r.get("plain"), str) and isinstance(r.get("md"), (str, type(None)))),
+        and isinstance(r.get("plain"), str) and isinstance(r.get("md"), (str, type(None)))
+        and isinstance(r.get("segments", []), list)),
     "payload_out": lambda r: isinstance(r, list) and all(isinstance(x, dict) for x in r),
     "event_in": lambda r: r is False or isinstance(r, dict),
     "message_blocked": lambda r: True,

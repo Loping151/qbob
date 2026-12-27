@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import time
@@ -103,6 +105,12 @@ def cdn_url(appid: str, fileid: str) -> str:
     """自己传的文件 -> 不带 rkey 的直链(渲染时补). 图片带 spec=0, 页面换 spec 取中/小图."""
     url = f"{CDN_DOWNLOAD}?appid={appid}&fileid={fileid}"
     return url + "&spec=0" if appid in ("1407", "1406") else url
+
+
+def fileid_head(blob: bytes) -> str:
+    """文件内容 -> 它的 fileid 的开头: fileid 是 base64url 的 protobuf, 头一项是文件的 SHA1.
+    后面还有大小、上传时间等, 同一个文件每次上传都不同, 只有这段能拿来认内容."""
+    return base64.urlsafe_b64encode(b"\x12\x14" + hashlib.sha1(blob).digest()).decode()[:29]
 
 
 def raw_url_until(url: str) -> int:

@@ -72,9 +72,40 @@ def split_faces(segments: list[dict]) -> list[dict]:
     return merged
 
 
+# QQ markdown 里的图(别的 bot 发的, 或引用 bot 自己发的): 带显示宽高, 地址是平台转存的
+MD_IMAGE_TAG_RE = re.compile(r"!\[[^\[\]]*#\d+px\s*#\d+px\]\((https?://[^\s)]+)\)")
+_TABLE_LINE_RE = re.compile(r"^[ \t|:-]+$", re.M)
+
+
+def split_md_images(segments: list[dict]) -> list[dict]:
+    """把文本里的 markdown 图片切成 image 段, 后端才取得到图; 没有图的文本原样."""
+    out: list[dict] = []
+    for seg in segments:
+        parts = (MD_IMAGE_TAG_RE.split(str(seg["data"].get("text", "")))
+                 if seg.get("type") == "text" else [])
+        if len(parts) < 2:
+            out.append(seg)
+            continue
+        for index, part in enumerate(parts):
+            if index % 2:
+                out.append({"type": "image", "data": {
+                    "file": part, "url": part, "file_id": part, "subType": "0"}})
+                continue
+            # 图排成表格的, 抽走图还剩竖线与分隔行
+            part = _TABLE_LINE_RE.sub(lambda m: "" if "|" in m.group() else m.group(), part)
+            if index:
+                part = part.lstrip()
+            if index < len(parts) - 1:
+                part = part.rstrip()
+            if part:
+                out.append({"type": "text", "data": {"text": part}})
+    return out
+
+
 def inline_markup(text: str) -> list[dict]:
-    """一段平台文字 -> 段: 去掉附件占位, 表情切成 face 段(不含 @ 标记, 那个要建映射)."""
-    return split_faces([{"type": "text", "data": {"text": ATTACHMENT_TAG_RE.sub("", text)}}])
+    """一段平台文字 -> 段: 去掉附件占位, 表情切成 face 段, markdown 图片切成 image 段(不含 @ 标记, 那个要建映射)."""
+    return split_md_images(split_faces(
+        [{"type": "text", "data": {"text": ATTACHMENT_TAG_RE.sub("", text)}}]))
 
 
 # 群名 / 昵称 / 群名片里的小表情, QQ 客户端显示成图标:
