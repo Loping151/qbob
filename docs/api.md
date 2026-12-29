@@ -77,6 +77,13 @@
   `media://` 引用(可原样再发), 合并转发节点里的也一样, 不回传原始 base64。
 - 收到的 markdown 消息(别的 bot 发的)里的图 `![说明 #宽px #高px](地址)` 切成 `image` 段, 其余文字照旧;
   引用这类消息时 `get_msg` 里也是 `image` 段。
+- 开了「繁体转简体」插件时, 转过的消息事件在最外层多一个 `t2s_original`: `{"简体文字": "繁体原文"}`, 键值都去掉首尾空白。
+  `message`、`raw_message` 仍是简体, 指令照常触发; 要原文的后端拿收到的文字去查, 查不到就用收到的:
+
+  ```python
+  original = getattr(event, "t2s_original", None) or {}   # nonebot2; 没转过的消息没有这个字段
+  text = original.get(text, text)
+  ```
 - 按钮点击: `notice_type = "qqbot_interaction"`, 字段 `interaction_id`、`data`(平台原样)、
   `chat_type`、`scene`、`group_id`、`user_id`。本服务已替你回执平台。
   用户在 bot 资料页开关私聊主动消息也走这个通知(`data.resolved.authorize_data`, 开着带 `switch: true`),
