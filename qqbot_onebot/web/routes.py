@@ -413,14 +413,29 @@ def build_router() -> APIRouter:
         if limit:
             sql += " LIMIT ? OFFSET ?"
             args = args + [max(1, min(limit, 200)), max(0, offset)]
-        rows = await manager.db.fetchall(sql, args)
+        rows = [row_to_bot(row) for row in await manager.db.fetchall(sql, args)]
+        # 逐个会话取最后一条(走索引), 整表按 bot 求 max 要几秒
+        last_msg = {r["bot_appid"]: r["ts"] for r in await manager.db.fetchall(
+            "SELECT p.bot_appid, MAX((SELECT MAX(ts) FROM messages m WHERE m.bot_appid=p.bot_appid"
+            " AND m.chat_type=p.chat_type AND m.peer_openid=p.peer_openid)) AS ts"
+            " FROM peer_states p GROUP BY p.bot_appid")}
+        backends: list = [None] * len(rows)
+        if session["role"] != "user":
+            from ..core.provision import current_backends  # noqa: PLC0415
+            manager.provision.load()
+            backends = current_backends(manager.provision,
+                                        [row["onebot_endpoints"] for row in rows])
         bots = []
         stale: list = []
-        for row in rows:
-            bot = _mask(row_to_bot(row), session["role"])
+        for row, backend in zip(rows, backends):
+            bot = _mask(row, session["role"])
             live = manager.get_bot(bot["appid"])
             bot["running"] = live is not None and live.started
             bot["self_id"] = live.self_id if live else 0
+            bot["last_msg_at"] = last_msg.get(bot["appid"]) or 0
+            bot["group_stats"] = live.group_stats() if live else None
+            if backend is not None:
+                bot["backend"] = backend["profile"]
             bots.append(bot)
             # 名字仍是占位名 -> 后台补同步, 不阻塞本次响应
             if live is not None and live.started \

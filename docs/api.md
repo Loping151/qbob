@@ -383,7 +383,7 @@ curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 
 | 接口 | 角色 | 说明 |
 |---|---|---|
-| `GET /api/bots` | 只读 | 配置列表; 可选 `q` 搜索、`grp`、`tag`。不传 `limit` 时直接返回数组。非管理员看不到 `secret` |
+| `GET /api/bots` | 只读 | 配置列表; 可选 `q` 搜索、`grp`、`tag`。不传 `limit` 时直接返回数组。`backend` 是现在用的后端预设名(空 = 不是任何预设; 只读账号没有这一项), `group_stats` 是 `{total, disabled, noncompliant, admin}` 各类群的数量(没运行时为 null), `last_msg_at` 是最后一条消息的时间戳(0 = 没有记录)。非管理员看不到 `secret` |
 | `POST /api/bots` | 高级 | 新建, `appid` 与 `secret` 必填, 其余见下 |
 | `PUT /api/bots/{appid}` | 高级 | 改配置, 只传要改的字段; 保存后自动重载 |
 | `DELETE /api/bots/{appid}` | 管理员 | 删 bot 与它的全部数据; `?drop_backend=1` 时连 BotShepherd 里的连接一起删 |

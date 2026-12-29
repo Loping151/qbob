@@ -157,7 +157,7 @@ class ProvisionConfig:
 
 
 def _connections(connections_dir: Path):
-    """逐条产出 (连接 id, 监听端口), 读不了的跳过."""
+    """逐条产出 (连接 id, 监听端口, 配置), 读不了的跳过."""
     if not connections_dir.is_dir():
         return
     for path in sorted(connections_dir.glob("*.json")):
@@ -167,11 +167,11 @@ def _connections(connections_dir: Path):
             continue
         port = _port_of(str(data.get("client_endpoint", "")))
         if port:
-            yield path.stem, port
+            yield path.stem, port, data
 
 
 def _ports_declared_in(connections_dir: Path) -> set[int]:
-    return {port for _, port in _connections(connections_dir)}
+    return {port for _, port, _ in _connections(connections_dir)}
 
 
 def _port_free(port: int) -> bool:
@@ -241,7 +241,7 @@ def find_connection_by_endpoint(config: ProvisionConfig, ws_url: str) -> str | N
     port = _port_of(ws_url)
     if not port:
         return None
-    return next((cid for cid, p in _connections(config.connections_dir()) if p == port),
+    return next((cid for cid, p, _ in _connections(config.connections_dir()) if p == port),
                 None)
 
 
@@ -308,22 +308,27 @@ def _connection_of(config: ProvisionConfig, endpoints: list[dict]) -> str | None
                 None)
 
 
-def current_backend(config: ProvisionConfig, endpoints: list[dict]) -> dict:
-    """bot 现在接的后端 {targets, profile}; 顺序不论, 对不上任何预设时 profile 为空."""
+def current_backends(config: ProvisionConfig, bots: list[list[dict]]) -> list[dict]:
+    """各 bot(给的是端点列表)现在接的后端 {targets, profile}; 地址顺序不论, 对不上任何预设时 profile 为空."""
+    found = [[url for ep in endpoints if (url := str(ep.get("url") or ""))]
+             for endpoints in bots]
     if config.mode == "botshepherd":
-        targets = []
-        if config.bs.get("dir") and (cid := _connection_of(config, endpoints)):
-            try:
-                connection = json.loads(
-                    (config.connections_dir() / f"{cid}.json").read_text(encoding="utf-8"))
-                targets = list(connection.get("target_endpoints") or [])
-            except (ValueError, OSError):
-                pass
-    else:
-        targets = [url for ep in endpoints if (url := str(ep.get("url") or ""))]
-    name = next((str(p.get("name") or "") for p in config.data.get("profiles") or []
-                 if targets and set(p.get("targets") or []) == set(targets)), "")
-    return {"targets": targets, "profile": name}
+        by_port: dict[int, list] = {}
+        if config.bs.get("dir"):
+            for _, port, data in _connections(config.connections_dir()):
+                by_port.setdefault(port, list(data.get("target_endpoints") or []))
+        found = [next((by_port[port] for url in urls if (port := _port_of(url)) in by_port), [])
+                 for urls in found]
+    profiles = [(str(p.get("name") or ""), set(p.get("targets") or []))
+                for p in config.data.get("profiles") or []]
+    return [{"targets": targets,
+             "profile": next((name for name, urls in profiles
+                              if targets and urls == set(targets)), "")}
+            for targets in found]
+
+
+def current_backend(config: ProvisionConfig, endpoints: list[dict]) -> dict:
+    return current_backends(config, [endpoints])[0]
 
 
 async def retarget(manager, appid: str, profile_name: str = "") -> dict:

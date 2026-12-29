@@ -546,6 +546,17 @@ class BotInstance:
             "quota": self.quota.snapshot(),
         }
 
+    def group_stats(self) -> dict:
+        """各类群有几个, 管理台的条件筛选用."""
+        groups = [(openid, state) for (chat_type, openid), state in self._peer_states.items()
+                  if chat_type == "group"]
+        return {
+            "total": len(groups),
+            "disabled": sum(not self.peer_enabled("group", openid) for openid, _ in groups),
+            "noncompliant": sum(not state.compliant for _, state in groups),
+            "admin": sum(state.bot_role in ("admin", "owner") for _, state in groups),
+        }
+
     # ---------------- peer_state ----------------
 
     async def _load_peer_states(self) -> None:

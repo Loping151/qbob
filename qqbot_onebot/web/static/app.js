@@ -15,10 +15,12 @@ export const BASE = (() => {
 const ROLE_RANK = { user: 0, advanced: 1, admin: 2 };
 const ROLE_NAME = { user: "只读", advanced: "高级", admin: "管理员" };
 
+const emptyBotFilter = () => ({ q: "", tag: "", grp: "", conds: {}, open: false });
+
 const state = {
   me: null,               // {username, role}
   status: null,           // /api/status 缓存 (页脚用)
-  botFilter: { q: "", tag: "", grp: "" },
+  botFilter: emptyBotFilter(),
 };
 
 const rank = () => ROLE_RANK[state.me?.role] ?? -1;
@@ -665,23 +667,36 @@ async function renderBots(main) {
           ${grps.map((g) => { const v = g || UNGROUPED;
             return `<option value="${esc(v)}"${v === f.grp ? " selected" : ""}>${esc(g || "未分组")}</option>`; }).join("")}
         </select>
+        <button id="bot-conds-toggle" class="btn">筛选</button>
         ${canWrite() ? '<button id="bot-groups" class="btn">分组</button>' : ""}
         ${canWrite() ? '<button id="bot-qr" class="btn">扫码添加</button>' : ""}
         ${canWrite() ? '<button id="bot-add" class="btn primary">＋ 添加 Bot</button>' : ""}
       </div>
     </div>
+    <div id="bot-conds" class="condbar"></div>
     <div id="bot-tagbar" class="tagbar"></div>
     <div id="bot-list"></div>`;
 
   $("#bot-q").addEventListener("input", debounce((e) => {
     state.botFilter.q = e.target.value.trim();
-    botPage = 0;   // 换筛选回第一页
-    renderBotList();
+    refilterBots();
   }, 200));
   $("#bot-grp").addEventListener("change", (e) => {
     state.botFilter.grp = e.target.value;
-    botPage = 0;
-    renderBotList();
+    refilterBots();
+  });
+  $("#bot-conds-toggle").addEventListener("click", () => {
+    state.botFilter.open = !state.botFilter.open;
+    renderBotConds();
+  });
+  $("#bot-conds").addEventListener("change", (e) => {
+    state.botFilter.conds[e.target.dataset.cond] = e.target.value;
+    refilterBots();
+  });
+  $("#bot-conds").addEventListener("click", (e) => {
+    if (!e.target.closest("[data-conds-clear]")) return;
+    state.botFilter.conds = {};
+    refilterBots();
   });
   $("#bot-add")?.addEventListener("click", () => botFormModal(null));
   $("#bot-qr")?.addEventListener("click", qrConnectModal);
@@ -690,8 +705,96 @@ async function renderBots(main) {
   const list = $("#bot-list");
   list.addEventListener("click", onBotListClick);
   list.addEventListener("toggle", onGroupsToggle, true); // details 展开
+  renderBotFilters();
+}
+
+function renderBotFilters() {
+  renderBotConds();
   renderTagbar();
   renderBotList();
+}
+
+/** 换了筛选: 回第一页 */
+function refilterBots() {
+  botPage = 0;
+  renderBotFilters();
+}
+
+/** 条件筛选, 一项一个下拉. of(bot, 运行态) 给出它符合哪些选项(可以不止一个), 没有数据就给空;
+ *  opts 定选项的先后, 没写的按数量排 */
+const BOT_CONDS = [
+  { key: "backend", any: "后端不限",
+    of: (b) => (b.backend === undefined ? []
+      : [!b.onebot_endpoints?.length ? "没接后端" : b.backend || "自定义后端"]) },
+  { key: "link", any: "连接不限",
+    opts: ["连接正常", "QQ 未连接", "后端未连接", "没在运行", "已禁用"],
+    of: (b, live) => {
+      if (!b.enabled) return ["已禁用"];
+      if (!b.running || !live) return ["没在运行"];
+      const bad = [b.event_mode === "websocket" && !live.qq_connected && "QQ 未连接",
+        (live.links || []).some((l) => !l.connected) && "后端未连接"].filter(Boolean);
+      return bad.length ? bad : ["连接正常"];
+    } },
+  { key: "count", any: "群数不限", opts: ["没有群", "1 个群", "2 个群以上"],
+    of: ({ group_stats: g }) => (g ? [["没有群", "1 个群"][g.total] || "2 个群以上"] : []) },
+  { key: "groups", any: "群状态不限", opts: ["有未启用的群", "有不合规的群", "群都正常"],
+    of: ({ group_stats: g }) => {
+      if (!g?.total) return [];
+      const bad = [g.disabled && "有未启用的群", g.noncompliant && "有不合规的群"].filter(Boolean);
+      return bad.length ? bad : ["群都正常"];
+    } },
+  { key: "role", any: "群身份不限", opts: ["有群管身份", "没有群管身份"],
+    of: ({ group_stats: g }) => (g?.total ? [g.admin ? "有群管身份" : "没有群管身份"] : []) },
+  { key: "seen", any: "最近消息不限",
+    opts: ["1 天内有消息", "1～7 天没消息", "7 天以上没消息", "没有消息记录"],
+    of: ({ last_msg_at: ts }) => {
+      if (ts === undefined) return [];
+      const days = (Date.now() / 1000 - ts) / 86400;
+      return [!ts ? "没有消息记录" : days < 1 ? "1 天内有消息"
+        : days < 7 ? "1～7 天没消息" : "7 天以上没消息"];
+    } },
+  { key: "added", any: "添加时间不限", opts: ["7 天内添加", "7～30 天前添加", "30 天以前添加"],
+    of: (b) => {
+      const days = (Date.now() / 1000 - (b.created_at || 0)) / 86400;
+      return [days < 7 ? "7 天内添加" : days < 30 ? "7～30 天前添加" : "30 天以前添加"];
+    } },
+];
+
+const condsOf = (cond, b) => cond.of(b, botsCtx.live.get(b.appid));
+
+/** 选项后的数字是「其他筛选不变, 选它剩几个」; 所有 bot 都一样的条件分不出东西, 不列 */
+function renderBotConds() {
+  const { conds, open } = state.botFilter;
+  const shown = BOT_CONDS.map((cond) => {
+    const total = new Map();
+    for (const b of botsCtx.bots)
+      for (const v of condsOf(cond, b)) total.set(v, (total.get(v) || 0) + 1);
+    // 选中的预设被改名、最后一个掉线的又连上了: 退回不限
+    if (!total.has(conds[cond.key])) delete conds[cond.key];
+    const opts = cond.opts?.filter((v) => total.has(v)) ||
+      [...total.keys()].sort((a, b) => total.get(b) - total.get(a));
+    return { ...cond, opts, cur: conds[cond.key] || "" };
+  }).filter((c) => c.opts.length > 1 || c.cur);
+  const active = shown.some((c) => c.cur);
+
+  const toggle = $("#bot-conds-toggle");
+  toggle.classList.toggle("on", active);
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.classList.toggle("hidden", !shown.length);
+
+  const bar = $("#bot-conds");
+  const focused = bar.contains(document.activeElement) && document.activeElement.dataset.cond;
+  bar.classList.toggle("hidden", !open || !shown.length);
+  bar.innerHTML = shown.map((c) => {
+    const rest = filteredBots(c.key).flatMap((b) => condsOf(c, b));
+    return `<select data-cond="${c.key}"${c.cur ? ' class="on"' : ""}>
+      <option value="">${c.any}</option>
+      ${c.opts.map((v) => (v === c.cur ? `<option selected>${esc(v)}</option>`
+        : `<option value="${esc(v)}">${esc(v)}（${rest.filter((r) => r === v).length}）</option>`)).join("")}
+    </select>`;
+  }).join("") + (active
+    ? `<button type="button" class="btn ghost" data-conds-clear>清除（共 ${filteredBots().length} 个）</button>` : "");
+  if (focused) bar.querySelector(`[data-cond="${focused}"]`)?.focus();
 }
 
 function renderTagbar() {
@@ -706,23 +809,24 @@ function renderTagbar() {
   bar.querySelectorAll("[data-tag]").forEach((el) =>
     el.addEventListener("click", () => {
       state.botFilter.tag = state.botFilter.tag === el.dataset.tag ? "" : el.dataset.tag;
-      botPage = 0;   // 换筛选回第一页
-      renderTagbar(); renderBotList();
+      refilterBots();
     }));
   bar.querySelector("[data-tag-clear]")?.addEventListener("click", () => {
     state.botFilter.tag = "";
-    botPage = 0;   // 换筛选回第一页
-    renderTagbar(); renderBotList();
+    refilterBots();
   });
 }
 
 // 分组筛选里「未分组」的取值: 空串已经表示「全部分组」了
 const UNGROUPED = "\u0000none";
 
-function filteredBots() {
-  const { q, tag, grp } = state.botFilter;
+/** skip: 不算这一项条件(数它的各个选项时用) */
+function filteredBots(skip = "") {
+  const { q, tag, grp, conds } = state.botFilter;
   const ql = q.toLowerCase();
+  const active = BOT_CONDS.filter((c) => c.key !== skip && conds[c.key]);
   return botsCtx.bots.filter((b) => {
+    if (!active.every((c) => condsOf(c, b).includes(conds[c.key]))) return false;
     if (tag && !(b.tags || []).includes(tag)) return false;
     if (grp && (b.grp || "") !== (grp === UNGROUPED ? "" : grp)) return false;
     if (ql) {
@@ -896,8 +1000,7 @@ async function onBotListClick(e) {
   const tagEl = e.target.closest("[data-tag]");
   if (tagEl) {
     state.botFilter.tag = tagEl.dataset.tag;
-    botPage = 0;   // 换筛选回第一页
-    renderTagbar(); renderBotList();
+    refilterBots();
     return;
   }
   const refreshBtn = e.target.closest("[data-refresh]");
@@ -1335,15 +1438,15 @@ function epRowHTML(ep) {
 /** 滚到某个 bot 卡片并高亮 (列表可能还在渲染, 轮询等一会儿) */
 async function focusBot(appid) {
   closeModal();
-  state.botFilter = { q: appid, tag: "", grp: "" };
+  state.botFilter = { ...emptyBotFilter(), q: appid };
   botPage = 0;
   if (currentRoute() !== "bots") {
     location.hash = "#/bots";           // 触发 hashchange → navigate()
   } else {
     const input = $("#bot-q");
     if (input) input.value = appid;
-    renderTagbar();
-    renderBotList();
+    $("#bot-grp").value = "";
+    renderBotFilters();
   }
   for (let i = 0; i < 25; i++) {
     const card = [...document.querySelectorAll(".bot-card")]
