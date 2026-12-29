@@ -679,7 +679,8 @@ tr.msg-row { cursor: pointer; }
   .bot-meta { overflow-wrap: anywhere; }
 
   /* 弹窗: 全屏 sheet, 头部/底部吸附, 主体滚动 */
-  .modal-backdrop { padding: 0; align-items: stretch; }
+  /* 不能用 stretch: 会把 .modal 锁成一屏高, 表单更长时后半截没有底色 */
+  .modal-backdrop { padding: 0; align-items: flex-start; }
   .modal {
     width: 100% !important; max-width: none; min-height: 100%;
     border-radius: 0; border: none;
