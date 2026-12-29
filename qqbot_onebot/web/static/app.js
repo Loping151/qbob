@@ -720,77 +720,99 @@ function refilterBots() {
   renderBotFilters();
 }
 
-/** 条件筛选, 一项一个下拉. of(bot, 运行态) 给出它符合哪些选项(可以不止一个), 没有数据就给空;
- *  opts 定选项的先后, 没写的按数量排 */
+/** 按有几个群符合 key 分: 一个都没有 / 有 / 全部都是(也算「有」); 没有群的 bot 都不算 */
+const groupShare = ({ group_stats: g }, key, [none, some, all]) => (!g?.total ? []
+  : [g[key] ? some : none, g[key] === g.total && all].filter(Boolean));
+const daysSince = (ts) => (Date.now() / 1000 - (ts || 0)) / 86400;
+
+/** 条件筛选, 一项一个下拉. of(bot, 运行态) 给出它符合的选项, 可以不止一个;
+ *  opts 定选项的先后, 没写的有哪些列哪些, 多的在前 */
 const BOT_CONDS = [
-  { key: "backend", any: "后端不限",
-    of: (b) => (b.backend === undefined ? []
-      : [!b.onebot_endpoints?.length ? "没接后端" : b.backend || "自定义后端"]) },
-  { key: "link", any: "连接不限",
-    opts: ["连接正常", "QQ 未连接", "后端未连接", "没在运行", "已禁用"],
-    of: (b, live) => {
-      if (!b.enabled) return ["已禁用"];
-      if (!b.running || !live) return ["没在运行"];
-      const bad = [b.event_mode === "websocket" && !live.qq_connected && "QQ 未连接",
-        (live.links || []).some((l) => !l.connected) && "后端未连接"].filter(Boolean);
-      return bad.length ? bad : ["连接正常"];
-    } },
-  { key: "count", any: "群数不限", opts: ["没有群", "1 个群", "2 个群以上"],
-    of: ({ group_stats: g }) => (g ? [["没有群", "1 个群"][g.total] || "2 个群以上"] : []) },
-  { key: "groups", any: "群状态不限", opts: ["有未启用的群", "有不合规的群", "群都正常"],
-    of: ({ group_stats: g }) => {
-      if (!g?.total) return [];
-      const bad = [g.disabled && "有未启用的群", g.noncompliant && "有不合规的群"].filter(Boolean);
-      return bad.length ? bad : ["群都正常"];
-    } },
-  { key: "role", any: "群身份不限", opts: ["有群管身份", "没有群管身份"],
-    of: ({ group_stats: g }) => (g?.total ? [g.admin ? "有群管身份" : "没有群管身份"] : []) },
-  { key: "seen", any: "最近消息不限",
-    opts: ["1 天内有消息", "1～7 天没消息", "7 天以上没消息", "没有消息记录"],
+  { key: "enabled", name: "启用状态", opts: ["已启用", "已禁用"],
+    of: (b) => [b.enabled ? "已启用" : "已禁用"] },
+  { key: "qq", name: "QQ 连接", opts: ["QQ 已连接", "QQ 未连接"],
+    // Webhook 没有长连接, 在运行就算
+    of: (b, live) => [b.running && (b.event_mode === "webhook" || live?.qq_connected)
+      ? "QQ 已连接" : "QQ 未连接"] },
+  { key: "link", name: "后端连接", opts: ["后端已连接", "后端有断开", "没接后端"],
+    of: (b, live) => [live && !live.links?.length ? "没接后端"
+      : live?.links.every((l) => l.connected) ? "后端已连接" : "后端有断开"] },
+  { key: "backend", name: "后端预设",
+    of: (b) => (b.backend === undefined || !b.onebot_endpoints?.length ? [] : [b.backend || "自定义后端"]) },
+  { key: "error", name: "报错", opts: ["有报错", "没有报错"],
+    of: (b, live) => [live?.last_error ? "有报错" : "没有报错"] },
+  { key: "quota", name: "发送限制", opts: ["有会话发送受限", "发送正常"],
+    of: (b, live) => [live?.quota?.blocked?.length ? "有会话发送受限" : "发送正常"] },
+  { key: "count", name: "群数", opts: ["没有群", "1 个群", "2～4 个群", "5 个群以上"],
+    of: ({ group_stats: g }) => (g ? [["没有群", "1 个群"][g.total] ||
+      (g.total < 5 ? "2～4 个群" : "5 个群以上")] : []) },
+  { key: "groups", name: "群启用", opts: ["群全部启用", "有未启用的群", "群全部未启用"],
+    of: (b) => groupShare(b, "disabled", ["群全部启用", "有未启用的群", "群全部未启用"]) },
+  { key: "compliant", name: "群合规", opts: ["群全部合规", "有不合规的群", "群全部不合规"],
+    of: (b) => groupShare(b, "noncompliant", ["群全部合规", "有不合规的群", "群全部不合规"]) },
+  { key: "role", name: "群身份", opts: ["有群管身份", "全部是群管", "没有群管身份"],
+    of: (b) => groupShare(b, "admin", ["没有群管身份", "有群管身份", "全部是群管"]) },
+  { key: "seen", name: "最近消息",
+    opts: ["1 小时内有消息", "1 天内有消息", "1 天没消息", "3 天没消息", "没有消息记录"],
     of: ({ last_msg_at: ts }) => {
-      if (ts === undefined) return [];
-      const days = (Date.now() / 1000 - ts) / 86400;
-      return [!ts ? "没有消息记录" : days < 1 ? "1 天内有消息"
-        : days < 7 ? "1～7 天没消息" : "7 天以上没消息"];
+      const days = daysSince(ts);
+      return [days < 1 / 24 && "1 小时内有消息", days < 1 ? "1 天内有消息" : "1 天没消息",
+        days >= 3 && "3 天没消息", !ts && "没有消息记录"].filter(Boolean);
     } },
-  { key: "added", any: "添加时间不限", opts: ["7 天内添加", "7～30 天前添加", "30 天以前添加"],
+  { key: "added", name: "添加时间", opts: ["1 天内添加", "7 天内添加", "30 天内添加", "30 天以前添加"],
     of: (b) => {
-      const days = (Date.now() / 1000 - (b.created_at || 0)) / 86400;
-      return [days < 7 ? "7 天内添加" : days < 30 ? "7～30 天前添加" : "30 天以前添加"];
+      const days = daysSince(b.created_at);
+      return [days < 1 && "1 天内添加", days < 7 && "7 天内添加",
+        days < 30 ? "30 天内添加" : "30 天以前添加"].filter(Boolean);
     } },
+  { key: "mode", name: "接入方式", opts: ["WebSocket", "Webhook"],
+    of: (b) => [b.event_mode === "websocket" ? "WebSocket" : "Webhook"] },
+  { key: "list", name: "群名单模式", opts: ["群白名单", "群黑名单"],
+    of: (b) => [b.group_list_mode === "black" ? "群黑名单" : "群白名单"] },
+  { key: "markdown", name: "Markdown", opts: ["Markdown 开", "Markdown 关"],
+    of: (b) => [b.markdown_enabled ? "Markdown 开" : "Markdown 关"] },
+  { key: "pass", name: "透传", opts: ["在用透传", "没用透传"],
+    of: (b, live) => [live?.passthrough?.sessions || live?.passthrough?.webhooks ? "在用透传" : "没用透传"] },
+  { key: "su", name: "超级用户", opts: ["设了超级用户", "没设超级用户"],
+    of: (b) => [b.superusers?.length ? "设了超级用户" : "没设超级用户"] },
+  { key: "notes", name: "备注", opts: ["有备注", "没有备注"],
+    of: (b) => [b.notes ? "有备注" : "没有备注"] },
 ];
 
 const condsOf = (cond, b) => cond.of(b, botsCtx.live.get(b.appid));
 
-/** 选项后的数字是「其他筛选不变, 选它剩几个」; 所有 bot 都一样的条件分不出东西, 不列 */
+/** 选项后的数字是「其他筛选不变, 选它剩几个」 */
 function renderBotConds() {
   const { conds, open } = state.botFilter;
+  const count = (list) => {
+    const n = new Map();
+    for (const v of list) n.set(v, (n.get(v) || 0) + 1);
+    return n;
+  };
   const shown = BOT_CONDS.map((cond) => {
-    const total = new Map();
-    for (const b of botsCtx.bots)
-      for (const v of condsOf(cond, b)) total.set(v, (total.get(v) || 0) + 1);
-    // 选中的预设被改名、最后一个掉线的又连上了: 退回不限
-    if (!total.has(conds[cond.key])) delete conds[cond.key];
-    const opts = cond.opts?.filter((v) => total.has(v)) ||
-      [...total.keys()].sort((a, b) => total.get(b) - total.get(a));
+    let { opts } = cond;
+    if (!opts) {
+      const all = count(botsCtx.bots.flatMap((b) => condsOf(cond, b)));
+      opts = [...all.keys()].sort((a, b) => all.get(b) - all.get(a));
+      if (!opts.includes(conds[cond.key])) delete conds[cond.key];   // 选中的预设改名了: 退回不限
+    }
     return { ...cond, opts, cur: conds[cond.key] || "" };
-  }).filter((c) => c.opts.length > 1 || c.cur);
+  }).filter((c) => c.opts.length);                                   // 只读账号看不到后端预设
   const active = shown.some((c) => c.cur);
 
   const toggle = $("#bot-conds-toggle");
   toggle.classList.toggle("on", active);
   toggle.setAttribute("aria-expanded", String(open));
-  toggle.classList.toggle("hidden", !shown.length);
 
   const bar = $("#bot-conds");
   const focused = bar.contains(document.activeElement) && document.activeElement.dataset.cond;
-  bar.classList.toggle("hidden", !open || !shown.length);
+  bar.classList.toggle("hidden", !open);
   bar.innerHTML = shown.map((c) => {
-    const rest = filteredBots(c.key).flatMap((b) => condsOf(c, b));
-    return `<select data-cond="${c.key}"${c.cur ? ' class="on"' : ""}>
-      <option value="">${c.any}</option>
+    const n = count(filteredBots(c.key).flatMap((b) => condsOf(c, b)));
+    return `<select data-cond="${c.key}" aria-label="${c.name}"${c.cur ? ' class="on"' : ""}>
+      <option value="">${c.name}</option>
       ${c.opts.map((v) => (v === c.cur ? `<option selected>${esc(v)}</option>`
-        : `<option value="${esc(v)}">${esc(v)}（${rest.filter((r) => r === v).length}）</option>`)).join("")}
+        : `<option value="${esc(v)}">${esc(v)}（${n.get(v) || 0}）</option>`)).join("")}
     </select>`;
   }).join("") + (active
     ? `<button type="button" class="btn ghost" data-conds-clear>清除（共 ${filteredBots().length} 个）</button>` : "");

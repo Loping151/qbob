@@ -252,7 +252,7 @@ details.groups td { white-space: nowrap; }
 .tagbar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
 .condbar {
   display: grid; gap: 8px; margin-bottom: 14px;
-  grid-template-columns: repeat(auto-fill, minmax(134px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 }
 .condbar select { min-width: 0; text-overflow: ellipsis; }
 .condbar select.on, .btn.on { border-color: var(--accent); color: var(--accent); }
