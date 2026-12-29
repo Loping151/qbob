@@ -415,7 +415,7 @@ bot 的可写字段:
 | 接口 | 角色 | 说明 |
 |---|---|---|
 | `GET /api/access` | 只读 | 黑白名单; 可选 `bot_appid`、`q`、`limit`、`offset` |
-| `POST /api/access` | 高级 | 加一条: `bot_appid`, `chat_type`(`group` / `private`), `list_type`(`white` / `black`), `virtual_id` 或 `openid`, 可选 `note` |
+| `POST /api/access` | 高级 | 加一条: `bot_appid`(必填, 没这个 bot 回 404), `chat_type`(`group` / `private`), `list_type`(`white` / `black`), `virtual_id` 或 `openid`, 可选 `note` |
 | `POST /api/access/toggle` | 高级 | 启停一个会话: `{"bot_appid", "chat_type", "openid", "enable"}` |
 | `DELETE /api/access/{entry_id}` | 高级 | 删一条 |
 | `GET /api/idmap` | 只读 | 15 位 id 与 openid 对照; 可选 `q`、`kind`(`user` / `group` / `bot`)、`limit`、`offset` |
@@ -449,7 +449,7 @@ bot 的可写字段:
 | `GET /api/plugins` | 只读 | 插件列表与配置项 |
 | `PUT /api/plugins/{name}` | 管理员 | `{"enabled", "config"}`, 都可选 |
 | `POST /api/plugins/reload` | 管理员 | 重新加载插件 |
-| `GET /api/provision/config` | 高级 | 后端预设 |
+| `GET /api/provision/config` | 高级 | 后端预设; 可选 `appid`, 多返回 `_current`: 这个 bot 现在的下游 `targets` 与对应预设名 `profile`(不是任何预设时为空) |
 | `PUT /api/provision/config` | 管理员 | 整份覆盖: `{"mode", "bs", "profiles"}`, 先取再改 |
 | `POST /api/provision/bs_credential` | 管理员 | 填 BotShepherd 的 API Key: `{"api_key"}`, 验证通过才存, 空串为清除 |
 | `POST /api/provision/run` | 高级 | 按预设给还没有后端的 bot 配后端: `{"appid"}`, 可选 `profile`、`description`、`grp` |

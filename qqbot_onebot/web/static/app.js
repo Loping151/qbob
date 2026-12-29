@@ -1267,11 +1267,24 @@ function createdNextStepModal(bot) {
   $("[data-go]", modal).addEventListener("click", () => provisionRunModal(bot));
 }
 
+/** 预设下拉的选项: 选中 bot 现在用的那个; 接了别的地址就多一项「自定义」, 没接过才选默认 */
+function presetOptionsHTML(profiles, current) {
+  const picked = current ? profiles.findIndex((p) => p.name === current.profile)
+    : profiles.findIndex((p) => p.default);
+  return (current && picked < 0 ? '<option value="" selected>自定义（当前）</option>' : "") +
+    profiles.map((p, i) => {
+      const tags = [current && i === picked && "当前", p.default && "默认"].filter(Boolean);
+      return `<option value="${i}"${i === picked ? " selected" : ""}>${esc(p.name)}` +
+        `${tags.length ? `（${tags.join("、")}）` : ""}</option>`;
+    }).join("");
+}
+
 /** 编辑 Bot 里的「应用预设」: 直连模式把预设的地址填进端点行(保存才生效);
  *  BotShepherd 模式改这个 bot 那条 BS 连接的下游(立即生效), 没接过的交给卡片上的「配置后端」 */
 async function loadPresetPicker(modal, appid, hasEndpoints) {
   let cfg;
-  try { cfg = await api(`${BASE}/api/provision/config`); } catch { return; }
+  const query = appid ? `?appid=${encodeURIComponent(appid)}` : "";
+  try { cfg = await api(`${BASE}/api/provision/config${query}`); } catch { return; }
   const box = $("#ep-preset", modal);
   const hint = $("#ep-hint", modal);
   const profiles = cfg?.profiles || [];
@@ -1281,15 +1294,16 @@ async function loadPresetPicker(modal, appid, hasEndpoints) {
     hint.textContent = "BotShepherd 模式：用卡片上的「配置后端」按预设建连接";
     return;
   }
-  box.innerHTML = `<select id="ep-preset-sel">${profiles.map((p, i) =>
-    `<option value="${i}"${p.default ? " selected" : ""}>${esc(p.name)}${p.default ? "（默认）" : ""}</option>`).join("")}</select>
+  const current = cfg._current?.targets?.length ? cfg._current : null;
+  box.innerHTML = `<select id="ep-preset-sel">${presetOptionsHTML(profiles, current)}</select>
     <button type="button" class="btn small" id="ep-preset-apply">应用预设</button>`;
   if (viaBs) {
-    hint.textContent = "BotShepherd 模式：端点是 BotShepherd 的连接，「应用预设」改这条连接的下游，立即生效";
+    hint.textContent = "BotShepherd 模式：端点是 BotShepherd 的连接，「应用预设」改这条连接的下游，立即生效" +
+      (current ? `。现在的下游：${current.targets.join("、")}` : "");
   }
   $("#ep-preset-apply", modal).addEventListener("click", async (e) => {
-    const p = profiles[Number($("#ep-preset-sel", modal).value)];
-    if (!p) return;
+    const p = profiles[$("#ep-preset-sel", modal).value];
+    if (!p) { toast("先选一个预设", "warn"); return; }
     if (!viaBs) {
       $("#ep-rows", modal).innerHTML = (p.targets || []).map((url) =>
         epRowHTML({ url, access_token: p.access_token || "" })).join("");
@@ -1303,6 +1317,7 @@ async function loadPresetPicker(modal, appid, hasEndpoints) {
       const res = await apiTry(`${BASE}/api/provision/retarget`, {
         method: "POST", body: { appid, profile: p.name } });
       toast(res.message, res.applied ? "ok" : "warn", 5000);
+      loadPresetPicker(modal, appid, hasEndpoints);
     } catch { /* apiTry 已提示 */ } finally {
       btn.disabled = false;
     }

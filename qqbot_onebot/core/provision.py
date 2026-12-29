@@ -301,6 +301,31 @@ def direct_endpoints(config: ProvisionConfig, profile_name: str = "") -> list[di
             for url in profile.get("targets") or [] if str(url).strip()]
 
 
+def _connection_of(config: ProvisionConfig, endpoints: list[dict]) -> str | None:
+    """bot 端点对应的 BS 连接 id."""
+    return next((cid for ep in endpoints
+                 if (cid := find_connection_by_endpoint(config, str(ep.get("url") or "")))),
+                None)
+
+
+def current_backend(config: ProvisionConfig, endpoints: list[dict]) -> dict:
+    """bot 现在接的后端 {targets, profile}; 顺序不论, 对不上任何预设时 profile 为空."""
+    if config.mode == "botshepherd":
+        targets = []
+        if config.bs.get("dir") and (cid := _connection_of(config, endpoints)):
+            try:
+                connection = json.loads(
+                    (config.connections_dir() / f"{cid}.json").read_text(encoding="utf-8"))
+                targets = list(connection.get("target_endpoints") or [])
+            except (ValueError, OSError):
+                pass
+    else:
+        targets = [url for ep in endpoints if (url := str(ep.get("url") or ""))]
+    name = next((str(p.get("name") or "") for p in config.data.get("profiles") or []
+                 if targets and set(p.get("targets") or []) == set(targets)), "")
+    return {"targets": targets, "profile": name}
+
+
 async def retarget(manager, appid: str, profile_name: str = "") -> dict:
     """BS 模式: 把 bot 已有连接的下游换成预设的地址; 返回 {connection_id, targets, applied}."""
     cfg = manager.provision
@@ -312,9 +337,7 @@ async def retarget(manager, appid: str, profile_name: str = "") -> dict:
     if row is None:
         raise BotNotFound("bot 不存在")
     endpoints = json.loads(row["onebot_endpoints"] or "[]")
-    connection_id = next(
-        (cid for ep in endpoints
-         if (cid := find_connection_by_endpoint(cfg, str(ep.get("url") or "")))), None)
+    connection_id = _connection_of(cfg, endpoints)
     if connection_id is None:
         raise ProvisionError("没找到这个 bot 对应的 BotShepherd 连接; 没配过后端的请用「配置后端」")
     path = cfg.connections_dir() / f"{connection_id}.json"

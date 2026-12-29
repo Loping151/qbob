@@ -131,6 +131,16 @@ def _validate_bot_fields(body: dict, *, require_secret: bool) -> None:
             raise HTTPException(status_code=400, detail="secret 不能为空/掩码")
 
 
+async def _require_bot(manager, appid: str):
+    """按 appid 取 bots 行; 没给或没这个 bot 就报错."""
+    if not appid:
+        raise HTTPException(status_code=400, detail="缺少 bot 的 appid")
+    row = await manager.db.fetchone("SELECT * FROM bots WHERE appid=?", (appid,))
+    if row is None:
+        raise HTTPException(status_code=404, detail="bot 不存在")
+    return row
+
+
 _PREVIEW_TYPES = {"image": "image", "mface": "image", "video": "video",
                   "record": "audio", "audio": "audio", "file": "file"}
 
@@ -456,9 +466,7 @@ def build_router() -> APIRouter:
                          session: dict = require_role("advanced")):
         manager = request.app.state.manager
         body = await _json_body(request)
-        row = await manager.db.fetchone("SELECT * FROM bots WHERE appid=?", (appid,))
-        if row is None:
-            raise HTTPException(status_code=404, detail="bot 不存在")
+        row = await _require_bot(manager, appid)
         # 空/掩码 secret 视为"不修改"(前端编辑时留空)
         if "secret" in body and (not str(body["secret"]) or "•" in str(body["secret"])):
             body = {k: v for k, v in body.items() if k != "secret"}
@@ -667,11 +675,19 @@ def build_router() -> APIRouter:
     # ---------------- 一键配置后端 ----------------
 
     @router.get("/provision/config")
-    async def provision_config(request: Request,
+    async def provision_config(request: Request, appid: str = "",
                                session: dict = require_role("advanced")):
-        cfg = request.app.state.manager.provision
+        """带 appid 时多给 _current: 这个 bot 现在接的下游与对应预设."""
+        manager = request.app.state.manager
+        cfg = manager.provision
         cfg.load()
-        return cfg.masked()
+        data = cfg.masked()
+        if appid:
+            from ..core.provision import current_backend  # noqa: PLC0415
+            row = await _require_bot(manager, appid)
+            data["_current"] = current_backend(
+                cfg, json.loads(row["onebot_endpoints"] or "[]"))
+        return data
 
     @router.put("/provision/config")
     async def provision_config_update(request: Request,
@@ -1036,11 +1052,12 @@ def build_router() -> APIRouter:
     async def add_access(request: Request, session: dict = require_role("advanced")):
         manager = request.app.state.manager
         body = await _json_body(request)
-        bot_appid = str(body.get("bot_appid", ""))
+        bot_appid = str(body.get("bot_appid") or "").strip()
         chat_type = str(body.get("chat_type", "group"))
         list_type = str(body.get("list_type", "white"))
         if chat_type not in ("group", "private") or list_type not in ("white", "black"):
             raise HTTPException(status_code=400, detail="chat_type/list_type 非法")
+        await _require_bot(manager, bot_appid)
         openid = str(body.get("openid", "")).strip()
         virtual_id = _int(body, "virtual_id")
         if not openid and virtual_id:
@@ -1072,6 +1089,8 @@ def build_router() -> APIRouter:
         enable = bool(body.get("enable"))
         if chat_type not in ("group", "private") or not openid or not bot_appid:
             raise HTTPException(status_code=400, detail="参数不完整")
+        if enable:
+            await _require_bot(manager, bot_appid)
         if enable:
             entry = manager.idmap.lookup_openid(bot_appid, "group"
                                                 if chat_type == "group" else "user",
