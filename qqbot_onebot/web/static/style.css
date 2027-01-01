@@ -447,8 +447,6 @@ details.groups th, details.groups td { padding: 5px 8px; }
 .qr-status {
   margin: 0; font-size: 13px; color: var(--muted);
 }
-.qr-exists { margin: 10px 0 14px; font-size: 13px; text-align: left; }
-.qr-exists > div { display: flex; gap: 10px; align-items: baseline; margin-bottom: 3px; }
 
 /* 定位到某个 bot 卡片时的高亮 */
 .bot-card.flash { animation: card-flash 2s ease-out; }
@@ -719,7 +717,7 @@ tr.msg-row { cursor: pointer; }
   .qr-url { flex-wrap: wrap; justify-content: flex-start; }
   .qr-url .mono { flex: 1 1 100%; overflow-wrap: anywhere; }
   .qr-url .copy-btn { margin-left: auto; min-width: 44px; min-height: 44px; }
-  .qr-exists > div, .prov-bot > div, .prov-kv { flex-wrap: wrap; }
+  .prov-bot > div, .prov-kv { flex-wrap: wrap; }
 
   /* 后端配置页: 预设卡片纵向堆叠, 名称独占一行 */
   .prov-sec-head { margin-top: 16px; }

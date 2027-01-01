@@ -1561,7 +1561,9 @@ function qrShowPanel(pending) {
 function qrPollLoop(pending) {
   qrStopPoll();
   let fails = 0;
+  let busy = false; // 换 secret 要等 bot 重连, 可能比轮询间隔久
   qrTimer = setInterval(async () => {
+    if (busy) return;
     if (qrPending !== pending) { qrStopPoll(); return; } // 被新任务顶掉
     const box = $("#qr-box"); // 弹窗开着才更新界面; 关了照样轮询
     const left = QR_TTL_MS - (Date.now() - pending.started);
@@ -1577,6 +1579,7 @@ function qrPollLoop(pending) {
     }
     let res;
     try {
+      busy = true;
       res = await api(`${BASE}/api/qrconnect/poll/${encodeURIComponent(pending.task.task_id)}`);
     } catch (e) {
       if (e.status === 401 || e.status === 403) { qrFinish(); return; }
@@ -1588,6 +1591,8 @@ function qrPollLoop(pending) {
       // 网络抖动: 弹窗开着就提示重试; 后台则默默重试到过期, 不丢任务
       if (++fails >= 3 && box) { qrFinish(); qrRetryPanel(`轮询失败: ${e.message}`); }
       return;
+    } finally {
+      busy = false;
     }
     fails = 0;
     const st = res?.status;
@@ -1595,8 +1600,10 @@ function qrPollLoop(pending) {
     qrFinish();
     if (st === "expired") { if (box) qrRetryPanel("二维码已过期"); return; }
     if (st === "exists") {
-      if (box) qrExistsPanel(res);
-      else toast(`扫码完成：bot ${res.appid} 已存在，未做改动`, "warn", 6000);
+      toast(`${res.name || res.appid}：${res.message}`, res.online ? "ok" : "warn", 6000);
+      if (currentRoute() !== "bots") return;
+      await navigate();                 // 列表换成最新状态; 扫码弹窗随之收起
+      if (box) focusBot(res.appid);
       return;
     }
     if (st === "ready") {
@@ -1622,21 +1629,6 @@ function qrRetryPanel(msg) {
     <div class="prov-msg err">${esc(msg)}</div>
     <button type="button" class="btn primary block" data-qr-retry>重新生成</button>`;
   box.querySelector("[data-qr-retry]").addEventListener("click", () => qrStart());
-}
-
-/** bot 已存在: 只展示, 不改任何东西 */
-function qrExistsPanel(res) {
-  const box = $("#qr-box");
-  if (!box || !document.body.contains(box)) return;
-  box.innerHTML = `
-    <div class="prov-msg warn">${esc(res.message || "该 bot 已存在，未做任何改动")}</div>
-    <div class="qr-exists">
-      <div><span class="prov-k">名称</span><b>${esc(res.name || "(未命名)")}</b></div>
-      <div><span class="prov-k">AppID</span><span class="mono wrap">${esc(res.appid || "")}</span></div>
-    </div>
-    <button type="button" class="btn primary block" data-qr-goto>查看这个 bot</button>
-    <p class="hint">没有改动任何配置。要换 secret 请到该 bot 的「编辑」里手动填。</p>`;
-  box.querySelector("[data-qr-goto]").addEventListener("click", () => focusBot(res.appid));
 }
 
 // ---------- 一键配置后端 ----------

@@ -637,8 +637,9 @@ def build_router() -> APIRouter:
     @router.get("/qrconnect/poll/{task_id}")
     async def qrconnect_poll(task_id: str, request: Request,
                              session: dict = require_role("advanced")):
-        """轮询扫码结果: pending / expired / exists(不覆盖) / ready.
+        """轮询扫码结果: pending / expired / exists / ready.
 
+        exists: 已有的 bot, 已换上新 secret 并启用.
         ready 只回凭据供前端预填, 由人确认后再建 bot.
         """
         from ..qq.qrconnect import (  # noqa: PLC0415
@@ -675,11 +676,14 @@ def build_router() -> APIRouter:
             "SELECT appid, name FROM bots WHERE appid=?", (appid,)
         )
         if existing is not None:
-            # 不覆盖已存在的 bot(旧 secret 可能在用, 重绑会换新)
-            logger.info("qrconnect: bot %s 已存在, 不覆盖", appid)
+            from ..core.builtin.create_bot import rebind_receipt  # noqa: PLC0415
+            live = await manager.rebind_bot(appid, secret)
+            logger.info("qrconnect: bot %s 重新授权 (by %s)", appid,
+                        session["username"])
             return {"status": "exists", "appid": appid,
-                    "name": existing["name"],
-                    "message": "该 bot 已存在，未做任何改动"}
+                    "name": (live.cfg.get("name") if live else "") or existing["name"],
+                    "online": bool(live and live.me_info),
+                    "message": rebind_receipt(live)}
 
         # 扫码者是号主而非服务方, 不自动填 su
         logger.info("qrconnect: 新 bot %s 凭据已获取 (by %s)", appid,

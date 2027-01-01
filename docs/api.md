@@ -399,7 +399,7 @@ curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
 | `GET /api/bots/{appid}/groups` | 只读 | 群状态, `limit` / `offset` |
 | `POST /api/bots/{appid}/refresh_group_state` | 高级 | 重新查询一个群的状态: `{"group_id"}` 或 `{"openid"}` |
 | `POST /api/qrconnect/start` | 高级 | 发起扫码接入, 返回 `task_id`、`connect_url`、二维码 SVG |
-| `GET /api/qrconnect/poll/{task_id}` | 高级 | 轮询扫码结果, `status` 为 `pending` / `expired` / `exists` / `ready`; `ready` 时带 `appid` 与 `secret`, 再调 `POST /api/bots` 建 |
+| `GET /api/qrconnect/poll/{task_id}` | 高级 | 轮询扫码结果, `status` 为 `pending` / `expired` / `exists` / `ready`; `exists` 是已有的 bot, 已换上新 secret 并启用, 带 `name`、`online`、`message`; `ready` 时带 `appid` 与 `secret`, 再调 `POST /api/bots` 建 |
 | `GET /api/groups` | 只读 | bot 分组 |
 | `POST /api/groups` | 高级 | 新建: `{"name"}` |
 | `PUT /api/groups` | 管理员 | 改名 `{"old", "new"}`; 设为默认 `{"name", "default": true}` |

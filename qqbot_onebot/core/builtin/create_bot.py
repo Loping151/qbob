@@ -1,4 +1,5 @@
 """创建bot(仅 su): 扫码授权 -> 建 bot -> 引用「号主？」回填 -> 按默认预设配后端.
+已有的 bot 重新授权: 只换 secret 并启用, 其余不动.
 
 号主确认前 bot 连着网关但不处理事件: 扫码页要等 bot 在线才显示「已连接」,
 又不能提前响应内置指令.
@@ -52,6 +53,19 @@ async def _identity(manager, appid: str) -> tuple[str, int, str]:
     cfg = live.cfg if live is not None else {}
     return (str(cfg.get("name") or ""), int(cfg.get("bot_qq") or 0),
             str(cfg.get("avatar") or ""))
+
+
+def _shown(name: str, bot_qq: int) -> str:
+    return (name or "(未取到名称)") + (f"  QQ {bot_qq}" if bot_qq else "")
+
+
+def rebind_receipt(live) -> str:
+    """已有 bot 重新授权后的回执(聊天与管理台共用)."""
+    if live is not None and live.muted:
+        return "该 bot 还在等待号主确认，已更新密钥"
+    if live is None or not live.me_info:
+        return "已更新密钥并启用，但暂时连不上平台，请到管理台查看原因"
+    return "已更新密钥并启用，原有配置不变"
 
 
 def owner_id_of(raw: str) -> str:
@@ -155,8 +169,12 @@ async def _wait_and_create(ctx: CommandContext, manager, task) -> None:
     exists = await manager.db.fetchone(
         "SELECT appid FROM bots WHERE appid=?", (appid,))
     if exists:
-        # 不覆盖已有 bot(secret 可能正在用)
-        await ctx.say(f"该 bot({appid}) 已存在，未做任何改动")
+        live = await manager.rebind_bot(appid, secret)
+        if live is not None and appid == ctx.bot.appid:
+            ctx.bot = live      # 重新授权的就是收指令的这个 bot, 旧实例已停
+        name, bot_qq, avatar = await _identity(manager, appid)
+        await ctx.say(f"{_shown(name, bot_qq)}\nAppID: {appid}\n{rebind_receipt(live)}",
+                      image=avatar)
         return
 
     # 先不启用, 号主确认后由 _finish 放上线; 网关先连上, 号主那边才不卡「连接中」
@@ -169,9 +187,7 @@ async def _wait_and_create(ctx: CommandContext, manager, task) -> None:
 
     name, bot_qq, avatar = await _identity(manager, appid)
     # 回显身份, 让 su 确认扫的是哪个号
-    shown = name or "(未取到名称)"
-    if bot_qq:
-        shown += f"  QQ {bot_qq}"
+    shown = _shown(name, bot_qq)
     if not option(manager, "ask_owner", True):
         await ctx.say(f"已接入: {shown}\nAppID: {appid}\n"
                       + await _finish(manager, appid, UNKNOWN_OWNER), image=avatar)

@@ -222,6 +222,21 @@ class BotManager:
             elif pending:
                 await self._launch(bot_cfg, muted=True)
 
+    async def rebind_bot(self, appid: str, secret: str) -> BotInstance | None:
+        """已有 bot 重新授权: 换上新 secret 并启用, 虚拟号、群名单、后端等都不动.
+
+        还在等号主确认的只换 secret, 不越过确认. 返回重新拉起的实例.
+        """
+        live = self.get_bot(appid)
+        pending = live is not None and live.muted
+        await self.db.execute(
+            f"UPDATE bots SET secret=?{'' if pending else ', enabled=1'} WHERE appid=?",
+            (secret, appid))
+        await self.reload_bot(appid, pending=pending)
+        logger.info("bot %s 重新授权: secret 已更新%s", appid,
+                    ", 仍等号主确认" if pending else "并启用")
+        return self.get_bot(appid)
+
     async def remove_bot(self, appid: str) -> None:
         """删 bot 并级联清掉其所有数据(否则 id_map 等孤儿常驻内存)."""
         async with self._reload_lock(appid):
